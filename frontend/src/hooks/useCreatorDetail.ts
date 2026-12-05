@@ -4,7 +4,7 @@ import { useStore } from '@/store/useStore';
 import {
   getAssetsByCreator, getAssetTranscript, markAsset, deleteAsset, bulkDeleteAssets, bulkMarkAssets,
   exportTranscripts, triggerCreatorDownload, getAssetFileUrl, browseAssetFolder,
-  triggerCreatorTranscribe, retranscribeAsset,
+  triggerCreatorTranscribe, retranscribeAsset, previewCreatorReconcile, reconcileCreator,
 } from '@/lib/api';
 import type { FolderBrowseResult, CreatorSyncMode } from '@/lib/api';
 import type { Asset } from '@/types';
@@ -30,6 +30,7 @@ export function useCreatorDetail() {
   const navigate = useNavigate();
   const location = useLocation();
   const creators = useStore((s) => s.creators);
+  const fetchCreators = useStore((s) => s.fetchCreators);
   const lastCompletedTaskTime = useStore((s) => s.lastCompletedTaskTime);
   const openAssetId = (location.state as { openAssetId?: string } | null)?.openAssetId;
 
@@ -37,6 +38,7 @@ export function useCreatorDetail() {
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
   const [viewingAsset, setViewingAsset] = useState<Asset | null>(null);
   const [transcriptContent, setTranscriptContent] = useState('');
   const [transcriptLoading, setTranscriptLoading] = useState(false);
@@ -158,6 +160,45 @@ export function useCreatorDetail() {
       setTranscribing(false);
     }
   }, [creatorUid, transcribing]);
+
+  /** 本地文件与数据库对账：先预览，再确认执行。只改状态/路径，不动文件。 */
+  const handleReconcile = useCallback(async () => {
+    if (!creatorUid || reconciling) return;
+    const uid = decodeURIComponent(creatorUid);
+    setReconciling(true);
+    try {
+      const preview = await previewCreatorReconcile(uid);
+      if (preview.changes === 0) {
+        toast.info('本地文件与数据库已一致', {
+          description: `检查 ${preview.checked} 条素材，磁盘上找到 ${preview.present} 个视频文件。`,
+        });
+        return;
+      }
+      const parts: string[] = [];
+      if (preview.missing_marked > 0) parts.push(`标记 ${preview.missing_marked} 条为「本地缺失」`);
+      if (preview.restored > 0) parts.push(`恢复 ${preview.restored} 条为已下载`);
+      if (preview.adopted > 0) parts.push(`确认 ${preview.adopted} 条为已下载`);
+      if (preview.repaired_paths > 0) parts.push(`修正 ${preview.repaired_paths} 条文件路径`);
+      if (preview.archived_normalized > 0) parts.push(`规范 ${preview.archived_normalized} 条为已归档`);
+      if (preview.pending_archived > 0) parts.push(`归档 ${preview.pending_archived} 条已有文稿的旧记录`);
+      if (preview.imported > 0) parts.push(`回填 ${preview.imported} 个未登记文件`);
+      if (!window.confirm(`将${parts.join('、')}。\n\n不会移动或删除任何文件。是否继续？`)) return;
+
+      const report = await reconcileCreator(uid);
+      const [freshAssets] = await Promise.all([
+        getAssetsByCreator(uid),
+        fetchCreators(true),
+      ]);
+      setAssets(freshAssets);
+      toast.success(`对账完成：${report.changes} 处已修正`, {
+        description: `仍缺失 ${report.missing_total} 条本地视频，可按「继续下载」重新补齐。`,
+      });
+    } catch {
+      /* api interceptor handles toast */
+    } finally {
+      setReconciling(false);
+    }
+  }, [creatorUid, reconciling, fetchCreators]);
 
   /** 对单条素材重新派发转写（失败或未完成时可用）。 */
   const handleRetranscribeAsset = useCallback(async (asset: Asset) => {
@@ -311,6 +352,7 @@ export function useCreatorDetail() {
     loading,
     syncing,
     transcribing,
+    reconciling,
     viewingAsset,
     setViewingAsset,
     transcriptContent,
@@ -331,6 +373,7 @@ export function useCreatorDetail() {
     creator,
     handleViewTranscript,
     handleSync,
+    handleReconcile,
     handleRetranscribeCreator,
     handleRetranscribeAsset,
     handleToggleStar,

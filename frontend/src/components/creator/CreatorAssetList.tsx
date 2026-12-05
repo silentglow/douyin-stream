@@ -15,6 +15,17 @@ export function StatusLabel({
   // 视频还没真正落到磁盘（只有元数据）时，不能显示成“待转写”，否则会让人以为
   // 只差转写这一步。corrupt_file 单独区分，方便定位坏文件。
   if (videoStatus && videoStatus !== 'downloaded' && videoStatus !== 'archived') {
+    if (videoStatus === 'missing') {
+      return (
+        <span
+          title="数据库曾记录已下载，但本地文件已不存在。点「继续下载」可补回，已转写的文稿不受影响"
+          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--color-iron)] px-2 py-0.5 rounded-full bg-[rgba(239,68,68,0.08)]"
+        >
+          <span className="status-dot bg-[var(--color-iron)] opacity-60" />
+          本地缺失
+        </span>
+      );
+    }
     if (videoStatus === 'corrupt_file') {
       return (
         <span

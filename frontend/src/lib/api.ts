@@ -73,7 +73,10 @@ export {
   toggleCreatorAutoSync,
   bulkSetCreatorAutoSync,
   refollowCreator,
+  previewCreatorReconcile,
+  reconcileCreator,
 } from '@/services/creators';
+export type { CreatorReconcileReport } from '@/services/creators';
 
 export {
   getAssets,

@@ -28,6 +28,7 @@ export function CreatorDetailWorkspace() {
     loading,
     syncing,
     transcribing,
+    reconciling,
     viewingAsset,
     setViewingAsset,
     transcriptContent,
@@ -48,6 +49,7 @@ export function CreatorDetailWorkspace() {
     creator,
     handleViewTranscript,
     handleSync,
+    handleReconcile,
     handleRetranscribeCreator,
     handleRetranscribeAsset,
     handleToggleStar,
@@ -333,6 +335,18 @@ export function CreatorDetailWorkspace() {
                   <div className="absolute right-0 top-full mt-1.5 w-52 rounded-xl border border-[var(--color-hairline)] bg-[var(--color-paper)] shadow-lg py-1 z-30">
                     <button
                       type="button"
+                      disabled={reconciling}
+                      onClick={() => {
+                        setMoreOpen(false);
+                        handleReconcile();
+                      }}
+                      className="w-full px-3.5 py-2.5 text-left text-[13px] text-[var(--color-bone)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04] disabled:opacity-40"
+                    >
+                      {reconciling ? '正在对账…' : '对账本地文件…'}
+                    </button>
+                    <div className="my-1 border-t border-[var(--color-hairline)]" />
+                    <button
+                      type="button"
                       onClick={() => {
                         setMoreOpen(false);
                         handleSync('incremental');
@@ -367,20 +381,38 @@ export function CreatorDetailWorkspace() {
             {diskAssetCount < downloadedCount ? (
               <>
                 数据库记录 <span className="font-semibold tabular-nums">{downloadedCount}</span> 个已下载，本地文件夹只找到{' '}
-                <span className="font-semibold tabular-nums">{diskAssetCount}</span> 个。差额通常是已经移出或删除的文件，系统不会自动补下；
+                <span className="font-semibold tabular-nums">{diskAssetCount}</span> 个。差额通常是已经移出或删除的文件。
+                <button
+                  type="button"
+                  onClick={handleReconcile}
+                  disabled={reconciling}
+                  className="underline underline-offset-2 hover:text-[var(--color-rust)] disabled:opacity-50"
+                >
+                  {reconciling ? '正在对账…' : '先对账'}
+                </button>
+                （只会把状态改成真实情况，不动文件），需要重新下载再
                 <button
                   type="button"
                   onClick={() => handleSync('full')}
                   className="underline underline-offset-2 hover:text-[var(--color-rust)]"
                 >
-                  如需重下请全量重拉
+                  全量重拉
                 </button>
                 。
               </>
             ) : (
               <>
                 本地有 <span className="font-semibold tabular-nums">{diskAssetCount}</span> 个视频，数据库只登记了{' '}
-                <span className="font-semibold tabular-nums">{downloadedCount}</span> 个。点「全部转写」会把多出的本地文件一并纳入。
+                <span className="font-semibold tabular-nums">{downloadedCount}</span> 个。点
+                <button
+                  type="button"
+                  onClick={handleReconcile}
+                  disabled={reconciling}
+                  className="underline underline-offset-2 hover:text-[var(--color-rust)] disabled:opacity-50"
+                >
+                  {reconciling ? '正在对账…' : '对账本地文件'}
+                </button>
+                可把多出的文件回填进库并纳入转写。
               </>
             )}
           </div>

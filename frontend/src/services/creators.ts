@@ -42,6 +42,47 @@ export const bulkSetCreatorAutoSync = async (
   return response.data;
 };
 
+/** 对账报告：数据库记录 vs 磁盘实际文件。 */
+export interface CreatorReconcileReport {
+  creator_uid: string;
+  folder: string;
+  skipped: boolean;
+  skipped_reason?: string;
+  checked: number;
+  present: number;
+  repaired_paths: number;
+  missing_marked: number;
+  restored: number;
+  adopted: number;
+  pending_archived: number;
+  archived_normalized: number;
+  imported: number;
+  missing_total: number;
+  orphan_archived: number;
+  missing_items: { asset_id: string; title: string; reason: string }[];
+  imported_items: { title: string; path: string }[];
+  changes: number;
+  applied: boolean;
+}
+
+/** 预览对账结果（不写库）。 */
+export const previewCreatorReconcile = async (
+  creatorUid: string,
+  signal?: AbortSignal,
+): Promise<CreatorReconcileReport> => {
+  const response = await apiClient.get(`/creators/${creatorUid}/reconcile`, { signal });
+  return response.data;
+};
+
+/** 执行对账：只改状态/路径，不移动、不删除任何文件。 */
+export const reconcileCreator = async (
+  creatorUid: string,
+  signal?: AbortSignal,
+): Promise<CreatorReconcileReport> => {
+  const response = await apiClient.post(`/creators/${creatorUid}/reconcile`, null, { signal });
+  return response.data;
+};
+
 export const refollowCreator = async (
   creatorUid: string,
   signal?: AbortSignal,

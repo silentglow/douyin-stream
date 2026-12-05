@@ -11,6 +11,8 @@ from pydantic import BaseModel
 
 from media_tools.bilibili.nickname import fetch_bilibili_profile
 from media_tools.common.paths import get_download_path, get_transcripts_path
+from media_tools.creators.folders import get_creator_folder_name
+from media_tools.creators.reconcile import reconcile_creator
 from media_tools.creators.repository import CreatorRepository
 from media_tools.store.db import get_db_connection, resolve_query_value, resolve_safe_path
 
@@ -72,43 +74,6 @@ def _scan_creator_disk_counts(folder_name: str) -> dict[str, int]:
     }
 
 
-def _get_creator_folder_name(creator: dict) -> str:
-    nickname = str(creator.get("nickname") or "").strip()
-    uid = str(creator.get("uid") or "").strip()
-
-    candidates: list[str] = []
-    if nickname:
-        candidates.append(nickname)
-        try:
-            from media_tools.douyin.utils.config import sanitize_folder_name
-
-            candidates.append(sanitize_folder_name(nickname))
-        except ImportError:
-            pass
-        value = re.sub(r'[<>"/\\|?*]', "", nickname).strip()
-        value = re.sub(r"\.+", "_", value).strip()
-        if value:
-            candidates.append(value)
-
-    if uid:
-        candidates.append(uid)
-
-    seen: set[str] = set()
-    deduped: list[str] = []
-    for c in candidates:
-        if c and c not in seen:
-            seen.add(c)
-            deduped.append(c)
-
-    download_base = get_download_path()
-    transcripts_base = get_transcripts_path()
-    for c in deduped:
-        if (download_base / c).exists() or (transcripts_base / c).exists():
-            return c
-
-    return deduped[0] if deduped else uid
-
-
 def _get_cached_creator_disk_counts(folder_name: str, *, refresh: bool = False) -> dict[str, int]:
     now = time.monotonic()
     with _disk_counts_lock:
@@ -145,7 +110,7 @@ def list_creators(
     try:
         creators = CreatorRepository.list_with_stats(limit=limit, offset=offset)
         for creator in creators:
-            folder_name = _get_creator_folder_name(creator)
+            folder_name = get_creator_folder_name(creator)
             creator.update(_get_cached_creator_disk_counts(folder_name, refresh=refresh))
         return creators
     except sqlite3.Error:
@@ -287,6 +252,36 @@ def refollow_creator(*, uid: str = Path(..., min_length=1, max_length=128)):
         raise
     except (sqlite3.Error, RuntimeError) as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/{uid}/reconcile")
+def preview_creator_reconcile(uid: str = Path(..., min_length=1, max_length=128)):
+    """预览本地文件与数据库状态的对账结果，不写库。"""
+    try:
+        report = reconcile_creator(uid, apply=False)
+    except (sqlite3.Error, OSError) as e:
+        logger.exception("preview_creator_reconcile failed")
+        raise HTTPException(status_code=500, detail=f"对账失败: {e}")
+    if report.get("skipped") and report.get("skipped_reason") == "创作者不存在":
+        raise HTTPException(status_code=404, detail="Creator not found")
+    return report
+
+
+@router.post("/{uid}/reconcile")
+def apply_creator_reconcile(uid: str = Path(..., min_length=1, max_length=128)):
+    """按磁盘实际情况修正素材状态：标记缺失、修路径、恢复、回填未登记文件。"""
+    try:
+        report = reconcile_creator(uid, apply=True)
+    except (sqlite3.Error, OSError) as e:
+        logger.exception("apply_creator_reconcile failed")
+        raise HTTPException(status_code=500, detail=f"对账失败: {e}")
+    if report.get("skipped") and report.get("skipped_reason") == "创作者不存在":
+        raise HTTPException(status_code=404, detail="Creator not found")
+    folder_name = report.get("folder")
+    if folder_name:
+        with _disk_counts_lock:
+            _disk_counts_cache.pop(folder_name, None)
+    return report
 
 
 @router.delete("/{uid}")
