@@ -164,3 +164,61 @@ def test_get_transcript_deletes_db_row_when_file_missing(tmp_path, monkeypatch) 
     assert remaining == 1
     status = conn.execute("SELECT transcript_status FROM media_assets WHERE asset_id='a1'").fetchone()[0]
     assert status == "completed"
+
+
+def test_register_local_assets_skips_file_owned_by_creator(tmp_path, monkeypatch) -> None:
+    """重新转写创作者素材时，不能为同一个文件再插一条 local:upload 副本。"""
+    downloads = tmp_path / "downloads"
+    media = downloads / "alice" / "foo.mp4"
+    media.parent.mkdir(parents=True)
+    media.write_bytes(b"ok")
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE creators (
+          uid TEXT PRIMARY KEY,
+          sec_user_id TEXT,
+          nickname TEXT,
+          platform TEXT,
+          sync_status TEXT,
+          last_fetch_time DATETIME
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE media_assets (
+          asset_id TEXT PRIMARY KEY,
+          creator_uid TEXT,
+          source_url TEXT,
+          title TEXT,
+          video_path TEXT,
+          video_status TEXT,
+          transcript_status TEXT,
+          transcript_path TEXT,
+          folder_path TEXT DEFAULT '',
+          create_time DATETIME,
+          update_time DATETIME
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO media_assets(asset_id, creator_uid, title, video_path, video_status, transcript_status)
+        VALUES('a1', 'c1', 'foo', 'alice/foo.mp4', 'failed', 'failed')
+        """
+    )
+    conn.commit()
+
+    monkeypatch.setattr("media_tools.assets.local.get_db_connection", lambda: conn)
+    monkeypatch.setattr("media_tools.assets.local.get_download_path", lambda: downloads)
+
+    from media_tools.assets.local import _register_local_assets
+
+    _register_local_assets([str(media)], delete_after=False)
+
+    count = conn.execute("SELECT COUNT(1) FROM media_assets WHERE creator_uid = 'local:upload'").fetchone()[0]
+    assert count == 0
+    assert conn.execute("SELECT COUNT(1) FROM media_assets").fetchone()[0] == 1

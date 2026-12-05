@@ -161,7 +161,9 @@ def check_bilibili_cookie(
             f"Cookie 缺少登录态字段（{'/'.join(missing)}），请重新获取",
         )
 
-    cache_key = hashlib.sha256(f"{proxy or ''}|{cookie}".encode()).hexdigest()
+    # None = 跟随系统代理，"" = 强制直连；两者网络路径不同，缓存必须区分。
+    proxy_key = "<inherit>" if proxy is None else proxy
+    cache_key = hashlib.sha256(f"{proxy_key}|{cookie}".encode()).hexdigest()
     now = time.monotonic()
     if use_cache:
         cached = _cache.get(cache_key)

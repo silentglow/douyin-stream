@@ -21,7 +21,12 @@ export const createCreatorSlice: StateCreator<StoreState, [], [], CreatorSlice> 
     if (!force && creatorsLoadedAt > 0 && Date.now() - creatorsLoadedAt < CREATORS_CACHE_TTL) {
       return creators;
     }
-    if (_fetchingCreators) return _fetchingCreators;
+    if (_fetchingCreators) {
+      const data = await _fetchingCreators;
+      // 强制刷新不能被在途的普通请求吞掉：等它结束后再补一次带 refresh 的请求。
+      if (force) return get().fetchCreators(true);
+      return data;
+    }
     const promise = (async () => {
       try {
         const data = await getCreators(force);

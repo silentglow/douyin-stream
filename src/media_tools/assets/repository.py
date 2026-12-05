@@ -124,7 +124,8 @@ class AssetRepository:
         sql = base_sql
         if where_clauses:
             sql += " WHERE " + " AND ".join(where_clauses)
-        sql += " ORDER BY update_time DESC LIMIT ? OFFSET ?"
+        # update_time 可能相同（批量写入），加 asset_id 让分页顺序稳定。
+        sql += " ORDER BY update_time DESC, asset_id ASC LIMIT ? OFFSET ?"
         params.extend([limit, offset])
 
         with get_db_connection() as conn:

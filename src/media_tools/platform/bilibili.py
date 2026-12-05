@@ -14,7 +14,7 @@ from media_tools.bilibili.cookie_check import (
     STATUS_VALID,
     check_bilibili_cookie,
 )
-from media_tools.bilibili.cookies import get_bilibili_cookie_string, mark_bilibili_cookie_expired
+from media_tools.bilibili.cookies import get_bilibili_cookie_and_account, mark_bilibili_cookie_expired
 from media_tools.bilibili.naming import sanitize_filename
 from media_tools.bilibili.task_control import (
     register_cancel_flag,
@@ -226,7 +226,7 @@ def download_up_by_url(
 
     proxy = normalize_download_proxy(get_app_config().bilibili_proxy)
 
-    cookie = get_bilibili_cookie_string()
+    cookie, cookie_account_id = get_bilibili_cookie_and_account()
     cookie_warning: str | None = None
     if cookie:
         cookie_check = check_bilibili_cookie(cookie, proxy=proxy)
@@ -242,20 +242,17 @@ def download_up_by_url(
             if cookie_check.status == STATUS_EXPIRED:
                 # nav 明确返回未登录，可以确定 Cookie 已失效，写回状态让设置页同步。
                 try:
-                    mark_bilibili_cookie_expired()
+                    mark_bilibili_cookie_expired(cookie_account_id)
                 except Exception:  # noqa: BLE001 - 状态写回失败不应阻塞下载
                     logger.debug("标记 B站 Cookie 过期失败", exc_info=True)
             cookie = ""
         elif cookie_check.status == STATUS_VALID:
             # 顺手记录昵称，设置页可以用它区分账号。
-            if cookie_check.nickname:
+            if cookie_check.nickname and cookie_account_id:
                 try:
                     from media_tools.accounts.repository import persist_nickname
-                    from media_tools.core.cookie_manager import get_cookie_manager
 
-                    active = get_cookie_manager().get_active_account("bilibili")
-                    if active:
-                        persist_nickname("bilibili", active.account_id, cookie_check.nickname)
+                    persist_nickname("bilibili", cookie_account_id, cookie_check.nickname)
                 except Exception:  # noqa: BLE001 - 昵称写回失败不应阻塞下载
                     logger.debug("保存 B站账号昵称失败", exc_info=True)
         else:

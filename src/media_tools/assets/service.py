@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from media_tools.assets.local import LOCAL_CREATOR_UID
 from media_tools.logger import get_logger
 from media_tools.store.db import get_db_connection, get_table_columns, update_fts_for_asset
 
@@ -43,10 +44,14 @@ class MediaAssetService:
                     """
                     SELECT asset_id FROM media_assets
                     WHERE video_path LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\'
-                    ORDER BY update_time DESC
+                    ORDER BY (creator_uid = ?) ASC, update_time DESC
                     LIMIT 1
                     """,
-                    (f"%{_escape_like(video_path.name)}%", f"%{_escape_like(video_path.stem)}%"),
+                    (
+                        f"%{_escape_like(video_path.name)}%",
+                        f"%{_escape_like(video_path.stem)}%",
+                        LOCAL_CREATOR_UID,
+                    ),
                 ).fetchone()
             return row["asset_id"] if row else None
         except sqlite3.Error as e:
@@ -240,7 +245,7 @@ class MediaAssetService:
                         WHERE rowid = (
                             SELECT rowid FROM media_assets
                             WHERE video_path LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\'
-                            ORDER BY update_time DESC
+                            ORDER BY (creator_uid = ?) ASC, update_time DESC
                             LIMIT 1
                         )
                         """,
@@ -250,6 +255,7 @@ class MediaAssetService:
                             full_text,
                             f"%{_escape_like(video_path.name)}%",
                             f"%{_escape_like(video_path.stem)}%",
+                            LOCAL_CREATOR_UID,
                         ),
                     )
                     if cur.rowcount == 0:

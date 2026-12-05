@@ -30,9 +30,11 @@ export function ActionMenuModal({
   onDeleteAsset,
   onRetranscribe,
 }: ActionMenuModalProps) {
+  // archived 表示转写后源视频已删除：后端按视频文件派发转写会直接 409，
+  // 因此只有视频仍在磁盘上的 downloaded 素材才允许「重新转写」。
   const canRetranscribe =
     !!asset &&
-    (asset.video_status === 'downloaded' || asset.video_status === 'archived') &&
+    asset.video_status === 'downloaded' &&
     asset.transcript_status !== 'running';
   return (
     <AnimatePresence>

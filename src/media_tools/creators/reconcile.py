@@ -206,8 +206,7 @@ def reconcile_creator(uid: str, *, apply: bool = False) -> dict[str, Any]:
                         "UPDATE media_assets SET video_path = ?, update_time = ? WHERE asset_id = ?",
                         (new_rel, now, asset_id),
                     )
-                if new_rel != video_path:
-                    report["repaired_paths"] += 1
+                status_changed = False
                 if video_status == "missing":
                     _update(
                         asset_id,
@@ -215,6 +214,7 @@ def reconcile_creator(uid: str, *, apply: bool = False) -> dict[str, Any]:
                         (new_rel, now, asset_id),
                     )
                     report["restored"] += 1
+                    status_changed = True
                 elif video_status == "pending":
                     # 下载其实已经完成，只是状态没回写（旧任务中断的典型残留）。
                     _update(
@@ -223,6 +223,10 @@ def reconcile_creator(uid: str, *, apply: bool = False) -> dict[str, Any]:
                         (new_rel, now, asset_id),
                     )
                     report["adopted"] += 1
+                    status_changed = True
+                # 同一行已经按状态变更计过一次，就不再重复算路径修复。
+                if new_rel != video_path and not status_changed:
+                    report["repaired_paths"] += 1
                 continue
 
             # 文件确实不在磁盘上。

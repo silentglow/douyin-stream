@@ -8,8 +8,10 @@ import json
 import logging
 import sqlite3
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+from media_tools.common.paths import get_download_path
 from media_tools.core.config import get_runtime_setting_bool
 from media_tools.core.task_progress import Stage
 from media_tools.douyin.core.cancel_registry import (
@@ -90,6 +92,65 @@ def _make_ytdlp_progress_cb(task_id: str, total_hint: int = 0):
                 update_video_progress(task_id, 0.0)
 
     return cb
+
+
+_DOWNLOAD_ARCHIVES = {
+    "bilibili": ".bilibili-download-archive.txt",
+    "youtube": ".youtube-download-archive.txt",
+}
+
+
+def _archive_tokens_for_asset(platform: str, asset_id: str) -> set[str]:
+    """把 media_assets.asset_id 还原成 yt-dlp 下载归档里的视频 id。"""
+    if not asset_id:
+        return set()
+    if platform == "youtube":
+        prefix = "youtube:"
+        return {asset_id[len(prefix) :]} if asset_id.startswith(prefix) else set()
+    if platform == "bilibili":
+        prefix = "bilibili:"
+        if not asset_id.startswith(prefix):
+            return set()
+        parts = asset_id[len(prefix) :].split(":")
+        if not parts or not parts[0]:
+            return set()
+        tokens = {parts[0]}
+        if len(parts) > 1 and parts[1].startswith("p"):
+            tokens.add(f"{parts[0]}_{parts[1]}")
+        return tokens
+    return set()
+
+
+def _prune_download_archive(archive_path: Path, tokens: set[str]) -> int:
+    """从 yt-dlp 的永久归档里删除指定视频 id。
+
+    归档的作用是跳过已下载视频；但文件被手动删除（或被对账标记为
+    ``missing``）后，归档里的 id 仍在，导致「补下未下载」什么都不下。
+    在 missing 模式下先剔除这些 id，文件才可能被真正补回来。
+    """
+    if not tokens or not archive_path.is_file():
+        return 0
+    try:
+        lines = archive_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        logger.warning(f"读取下载归档失败: {archive_path}", exc_info=True)
+        return 0
+    kept: list[str] = []
+    removed = 0
+    for line in lines:
+        parts = line.split()
+        if parts and parts[-1] in tokens:
+            removed += 1
+            continue
+        kept.append(line)
+    if not removed:
+        return 0
+    try:
+        archive_path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+    except OSError:
+        logger.warning(f"写回下载归档失败: {archive_path}", exc_info=True)
+        return 0
+    return removed
 
 
 def _resolve_sync_plan(mode: str, batch_size: int | None, last_fetch_time: str | None) -> dict[str, Any]:
@@ -216,6 +277,8 @@ class CreatorSyncWorker(BaseWorker):
         await self.report_progress(0.05, f"开始同步 {display_name} 的视频（{mode_label}）...", stage="fetching")
 
         skip_existing = plan["skip_existing"]
+        if mode == "missing":
+            self._unarchive_missing_videos(uid, platform)
         total_downloaded = 0
         all_new_files: list[str] = []
         last_result: dict[str, Any] = {}
@@ -312,6 +375,36 @@ class CreatorSyncWorker(BaseWorker):
     # ------------------------------------------------------------------
     # 下载逻辑
     # ------------------------------------------------------------------
+    def _unarchive_missing_videos(self, uid: str, platform: str) -> None:
+        """missing 模式：把已标记为缺失的视频从 yt-dlp 归档中剔除。
+
+        B站 / YouTube 使用 ``download_archive`` 永久记录下载过的 id。文件被删
+        除后 id 不会自动移除，``skip_existing`` 会把这些视频当作“已下载”跳过，
+        于是「补下未下载」永远补不回来。抖音走 F2，没有归档文件，无需处理。
+        """
+        filename = _DOWNLOAD_ARCHIVES.get(platform)
+        if not filename:
+            return
+        archive_path = get_download_path() / filename
+        if not archive_path.is_file():
+            return
+        tokens: set[str] = set()
+        try:
+            with get_db_connection() as conn:
+                rows = conn.execute(
+                    "SELECT asset_id FROM media_assets WHERE creator_uid = ? AND video_status = 'missing'",
+                    (uid,),
+                ).fetchall()
+        except (sqlite3.Error, OSError) as e:
+            logger.warning(f"[创作者同步] 查询缺失视频失败，跳过归档清理: {e}")
+            return
+        for row in rows:
+            asset_id = row["asset_id"] if isinstance(row, sqlite3.Row) else row[0]
+            tokens |= _archive_tokens_for_asset(platform, str(asset_id or ""))
+        removed = _prune_download_archive(archive_path, tokens)
+        if removed:
+            logger.info(f"[创作者同步] 已从下载归档移除 {removed} 条缺失视频，本次将重新下载")
+
     async def _download_bilibili(
         self,
         task_id: str,
