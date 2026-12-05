@@ -11,7 +11,16 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from media_tools.core.config import get_runtime_setting_bool
-from media_tools.douyin.core.cancel_registry import clear_download_progress, get_download_progress
+from media_tools.core.task_progress import Stage
+from media_tools.douyin.core.cancel_registry import (
+    clear_download_progress,
+    get_download_progress,
+    increment_downloaded,
+    init_download_progress,
+    set_current_video,
+    set_total_count,
+    update_video_progress,
+)
 from media_tools.scheduler.base import BaseWorker, register_worker
 from media_tools.scheduler.ops import update_task_progress
 from media_tools.store.db import get_db_connection, get_table_columns
@@ -50,13 +59,77 @@ def _build_interval_from_last_fetch(last_fetch_time: str | None) -> str | None:
         return None
 
 
+def _make_ytdlp_progress_cb(task_id: str, total_hint: int = 0):
+    """把 yt-dlp 进度回调写入共享进度表，供 ``_poll_download`` 轮询展示。
+
+    yt-dlp 在下载线程里高频调用这个回调，因此这里只做加锁内存写入；
+    真正面向任务系统的进度上报由 ``_poll_download`` 在事件循环里完成。
+    ``total_hint`` 用于限制 max_counts 场景下的总数（playlist_count 是完整数量）。
+    """
+    finished_ids: set[str] = set()
+
+    def cb(percent: float, message: str, extra: dict[str, Any] | None = None) -> None:
+        extra = extra or {}
+        count = extra.get("playlist_count")
+        if isinstance(count, int) and count > 0:
+            set_total_count(task_id, min(count, total_hint) if total_hint > 0 else count)
+
+        title = str(extra.get("title") or "")
+        index = extra.get("playlist_index")
+        if title:
+            set_current_video(task_id, title, index if isinstance(index, int) else None)
+
+        update_video_progress(task_id, min(max(percent, 0.0), 1.0) * 100)
+
+        if extra.get("status") == "finished" and title:
+            # yt-dlp 对同一视频的多个格式会各触发一次 finished，按 id 去重。
+            key = str(extra.get("id") or title)
+            if key not in finished_ids:
+                finished_ids.add(key)
+                increment_downloaded(task_id, title)
+                update_video_progress(task_id, 0.0)
+
+    return cb
+
+
+def _resolve_sync_plan(mode: str, batch_size: int | None, last_fetch_time: str | None) -> dict[str, Any]:
+    """把同步模式翻译成下载参数。
+
+    - incremental: 只拉 last_fetch_time 之后的内容；
+    - missing: 拉完整列表（interval=None）但 skip_existing=True，只补下缺失视频；
+    - full: 拉完整列表且强制重下（skip_existing=False）。
+    """
+    max_counts = None
+    interval = None
+    if batch_size is not None:
+        max_counts = batch_size
+        mode_label = f"每批 {batch_size} 个"
+    elif mode == "full":
+        mode_label = "全部"
+    elif mode == "missing":
+        # 补下缺失：不受 last_fetch_time 限制，但跳过磁盘上已有的视频。
+        mode_label = "补下未下载"
+    else:
+        interval = _build_interval_from_last_fetch(last_fetch_time)
+        mode_label = f"增量（{interval}）" if interval else "增量（退化全量）"
+
+    return {
+        "max_counts": max_counts,
+        "interval": interval,
+        "mode_label": mode_label,
+        "skip_existing": mode != "full",
+        "existing_source": "file" if mode == "full" else "file+db",
+    }
+
+
 @register_worker("creator_sync")
 class CreatorSyncWorker(BaseWorker):
     """创作者同步 Worker - 下载 + 自动转写。
 
     mode:
       - incremental: 基于 last_fetch_time 的时间范围增量同步
-      - full: 拉取博主全部视频
+      - missing: 拉取完整列表，但跳过已下载/已归档，只补下缺失的视频
+      - full: 拉取博主全部视频并强制重下（危险）
     """
 
     task_type = "creator_sync"
@@ -135,22 +208,14 @@ class CreatorSyncWorker(BaseWorker):
                     last_fetch_time = row["last_fetch_time"] if isinstance(row, dict) else row[0]
 
         # 确定下载参数
-        max_counts = None
-        interval = None
-
-        if batch_size is not None:
-            max_counts = batch_size
-            mode_label = f"每批 {batch_size} 个"
-        elif mode == "full":
-            max_counts = None
-            mode_label = "全部"
-        else:
-            interval = _build_interval_from_last_fetch(last_fetch_time)
-            mode_label = f"增量（{interval}）" if interval else "增量（退化全量）"
+        plan = _resolve_sync_plan(mode, batch_size, last_fetch_time)
+        max_counts = plan["max_counts"]
+        interval = plan["interval"]
+        mode_label = plan["mode_label"]
 
         await self.report_progress(0.05, f"开始同步 {display_name} 的视频（{mode_label}）...", stage="fetching")
 
-        skip_existing = self._mode != "full"
+        skip_existing = plan["skip_existing"]
         total_downloaded = 0
         all_new_files: list[str] = []
         last_result: dict[str, Any] = {}
@@ -261,23 +326,54 @@ class CreatorSyncWorker(BaseWorker):
         mid = sec_user_id or uid.split(":", 1)[-1]
         url = f"https://space.bilibili.com/{mid}"
         logger.info(f"[B站下载] 启动: space.bilibili.com/{mid} (max={max_counts or '全部'}, skip={skip_existing})")
-        try:
-            result = await asyncio.to_thread(
-                download_up_by_url, url, max_counts, skip_existing, None, task_id, False, not skip_existing
+        init_download_progress(task_id, total=max_counts or 0, stage=Stage.DOWNLOADING)
+        dl_task = asyncio.create_task(
+            asyncio.to_thread(
+                download_up_by_url,
+                url,
+                max_counts,
+                skip_existing,
+                _make_ytdlp_progress_cb(task_id, max_counts or 0),
+                task_id,
+                False,
+                not skip_existing,
             )
-        except (RuntimeError, OSError, ValueError) as e:
-            error_msg = str(e)
-            logger.error(f"[B站下载] 失败: {error_msg}")
-            if "412" in error_msg or "blocked" in error_msg.lower():
-                await self.report_progress(
-                    0.5,
-                    "B站请求被拦截(412)，请更换IP或稍后重试",
-                    stage="downloading",
-                )
-                raise RuntimeError(f"B站请求被拦截(412)，请更换IP或稍后重试: {error_msg}")
-            raise
+        )
+        poll_task = asyncio.create_task(self._poll_download(task_id))
+        try:
+            try:
+                result = await dl_task
+            except (RuntimeError, OSError, ValueError) as e:
+                error_msg = str(e)
+                logger.error(f"[B站下载] 失败: {error_msg}")
+                if "412" in error_msg or "blocked" in error_msg.lower():
+                    await self.report_progress(
+                        0.5,
+                        "B站请求被拦截(412)，请更换IP或稍后重试",
+                        stage="downloading",
+                    )
+                    raise RuntimeError(f"B站请求被拦截(412)，请更换IP或稍后重试: {error_msg}")
+                raise
+        finally:
+            poll_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await poll_task
+            clear_download_progress(task_id)
         if isinstance(result, dict):
             last_result.update(result)
+            cookie_warning = result.get("cookie_warning")
+            if cookie_warning:
+                await self.report_progress(
+                    0.5,
+                    f"B站 Cookie 已失效，本次以匿名方式下载：{cookie_warning}",
+                    stage="downloading",
+                )
+            if result.get("success") is False:
+                err = str(result.get("error") or "未知错误")
+                if "412" in err:
+                    err = f"B站请求被拦截(412)，请更换IP或稍后重试: {err}"
+                logger.error(f"[B站下载] 失败: {err}")
+                raise RuntimeError(err)
             new_files = result.get("new_files") or []
             uploader = result.get("uploader")
             logger.info(
@@ -302,14 +398,32 @@ class CreatorSyncWorker(BaseWorker):
         channel_id = sec_user_id or uid.split(":", 1)[-1]
         url = f"https://www.youtube.com/channel/{channel_id}"
         logger.info(f"[YouTube下载] 启动: {url} (max={max_counts or '全部'}, skip={skip_existing})")
-        try:
-            result = await asyncio.to_thread(
-                download_channel_by_url, url, max_counts, skip_existing, None, task_id, False, not skip_existing
+        init_download_progress(task_id, total=max_counts or 0, stage=Stage.DOWNLOADING)
+        dl_task = asyncio.create_task(
+            asyncio.to_thread(
+                download_channel_by_url,
+                url,
+                max_counts,
+                skip_existing,
+                _make_ytdlp_progress_cb(task_id, max_counts or 0),
+                task_id,
+                False,
+                not skip_existing,
             )
-        except (RuntimeError, OSError, ValueError) as e:
-            error_msg = str(e)
-            logger.error(f"[YouTube下载] 失败: {error_msg}")
-            raise
+        )
+        poll_task = asyncio.create_task(self._poll_download(task_id))
+        try:
+            try:
+                result = await dl_task
+            except (RuntimeError, OSError, ValueError) as e:
+                error_msg = str(e)
+                logger.error(f"[YouTube下载] 失败: {error_msg}")
+                raise
+        finally:
+            poll_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await poll_task
+            clear_download_progress(task_id)
         if isinstance(result, dict):
             last_result.update(result)
             new_files = result.get("new_files") or []
@@ -374,7 +488,7 @@ class CreatorSyncWorker(BaseWorker):
         return (result.get("new_files") or []) if isinstance(result, dict) else []
 
     async def _poll_download(self, task_id: str) -> None:
-        """Douyin 下载进度轮询。"""
+        """轮询共享下载进度表并上报任务进度（抖音/B站/YouTube 通用）。"""
         while True:
             await asyncio.sleep(5)
             info = get_download_progress(task_id)
@@ -390,12 +504,23 @@ class CreatorSyncWorker(BaseWorker):
             total = dl_info.get("total", 0)
             current_video = dl_info.get("current_video", "")
             current_index = dl_info.get("current_index", 0)
-            progress = 0.1 + 0.6 * (min(d / total, 1.0) if total > 0 else 0.0)
+            current_pct = min(max(float(dl_info.get("current_video_progress") or 0.0), 0.0), 100.0)
+            if total > 0:
+                partial = current_pct / 100.0
+                # playlist_index 能覆盖被跳过的视频，比单看已下载数更接近真实位置。
+                fraction = (current_index - 1 + partial) / total if current_index > 0 else (d + partial) / total
+                progress = 0.1 + 0.6 * min(fraction, 1.0)
+            else:
+                progress = 0.1
+            if current_video:
+                message = f"正在下载 ({current_index}/{total}): {current_video}"
+                if total > 0:
+                    message += f" {current_pct:.0f}%"
+            else:
+                message = f"已下载 {d} 个，跳过 {s} 个"
             await self.report_progress(
                 progress,
-                f"正在下载 ({current_index}/{total}): {current_video}"
-                if current_video
-                else f"已下载 {d} 个，跳过 {s} 个",
+                message,
                 stage=info.get("stage", "downloading"),
                 pipeline_progress={
                     "download": {
@@ -403,6 +528,7 @@ class CreatorSyncWorker(BaseWorker):
                         "total": total,
                         "current_title": current_video,
                         "current_index": current_index,
+                        "current_progress": current_pct,
                     },
                 },
                 subtasks=subtasks,

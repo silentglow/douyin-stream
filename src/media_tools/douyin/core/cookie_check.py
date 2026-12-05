@@ -165,7 +165,9 @@ def _interpret_response(http_status: int, body: str) -> DouyinCookieCheckResult:
                 "被抖音风控拦截（设备指纹 UIFID 失效），请重新获取 Cookie",
                 http_status,
             )
-        return DouyinCookieCheckResult(False, STATUS_BLOCKED, "抖音接口返回 403，Cookie 可能已失效或被风控", http_status)
+        return DouyinCookieCheckResult(
+            False, STATUS_BLOCKED, "抖音接口返回 403，Cookie 可能已失效或被风控", http_status
+        )
 
     if http_status == 429:
         return DouyinCookieCheckResult(False, STATUS_ERROR, "请求过于频繁（429），请稍后再试", http_status)
@@ -191,9 +193,7 @@ async def check_douyin_cookie(cookie: str, *, timeout: float = 10.0) -> DouyinCo
         http_status, body = await _probe_login_state(cookie, timeout)
     except Exception as exc:  # pragma: no cover - 依赖外部网络
         logger.warning("抖音 Cookie 自检请求失败: %s", exc)
-        return DouyinCookieCheckResult(
-            False, STATUS_ERROR, f"自检请求失败：{exc}", None, missing_keys=missing
-        )
+        return DouyinCookieCheckResult(False, STATUS_ERROR, f"自检请求失败：{exc}", None, missing_keys=missing)
 
     result = _interpret_response(http_status, body)
     result.missing_keys = missing

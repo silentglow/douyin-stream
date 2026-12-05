@@ -9,14 +9,18 @@ from pydantic import BaseModel
 from media_tools.accounts.auth_state import default_qwen_auth_state_path, has_qwen_auth_state, save_qwen_cookie_string
 from media_tools.accounts.db_account_pool import build_qwen_auth_state_path_for_account
 from media_tools.accounts.quota import get_quota_snapshot, remaining_hours_from_snapshot
-from media_tools.accounts.repository import AccountRepository
+from media_tools.accounts.repository import AccountRepository, persist_nickname
 from media_tools.accounts.status import claim_qwen_quota, get_qwen_account_status
+from media_tools.bilibili.cookie_check import check_bilibili_cookie
 from media_tools.core.config import (
+    get_app_config,
     get_runtime_setting,
     get_runtime_setting_bool,
     get_runtime_setting_int,
+    normalize_download_proxy,
     set_runtime_setting,
 )
+from media_tools.core.cookie_manager import get_cookie_manager
 from media_tools.douyin.core.config_mgr import get_config
 from media_tools.transcribe.errors import ErrorType, classify_error
 
@@ -45,6 +49,11 @@ class DouyinAccountRequest(BaseModel):
 class BilibiliAccountRequest(BaseModel):
     cookie_string: str
     remark: str = ""
+
+
+class BilibiliCookieCheckRequest(BaseModel):
+    cookie_string: str | None = None
+    account_id: str | None = None
 
 
 class YoutubeAccountRequest(BaseModel):
@@ -141,11 +150,19 @@ def _validate_cookie_string(cookie_string: str) -> str:
 
 
 @router.post("/douyin")
-def add_douyin_account(req: DouyinAccountRequest):
+async def add_douyin_account(req: DouyinAccountRequest):
     try:
         cookie = _validate_cookie_string(req.cookie_string)
         account_id = str(uuid.uuid4())
         AccountRepository.create(account_id, "douyin", cookie, req.remark)
+        # 导入时顺带取一次昵称，便于在设置页识别账号
+        try:
+            from media_tools.douyin.core.cookie_check import check_douyin_cookie
+
+            result = await check_douyin_cookie(cookie)
+            persist_nickname("douyin", account_id, result.nickname)
+        except Exception:  # noqa: BLE001 - 昵称获取失败不应阻塞账号导入
+            logger.debug("抖音账号导入时获取昵称失败", exc_info=True)
         return {"status": "success", "account_id": account_id}
     except HTTPException:
         raise
@@ -185,11 +202,52 @@ def add_bilibili_account(req: BilibiliAccountRequest):
         cookie = _validate_cookie_string(req.cookie_string)
         account_id = str(uuid.uuid4())
         AccountRepository.create(account_id, "bilibili", cookie, req.remark)
+        # 导入时顺带取一次昵称，便于在设置页识别账号
+        try:
+            proxy = normalize_download_proxy(get_app_config().bilibili_proxy)
+            result = check_bilibili_cookie(cookie, proxy=proxy)
+            persist_nickname("bilibili", account_id, result.nickname)
+        except Exception:  # noqa: BLE001 - 昵称获取失败不应阻塞账号导入
+            logger.debug("B站账号导入时获取昵称失败", exc_info=True)
         return {"status": "success", "account_id": account_id}
     except HTTPException:
         raise
     except (sqlite3.Error, OSError, ValueError) as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+def _resolve_bilibili_cookie(cookie_string: str | None, account_id: str | None) -> tuple[str, str, str | None]:
+    """确定要自检的 B站 Cookie、来源以及对应的账号 ID。"""
+    if cookie_string and cookie_string.strip():
+        return cookie_string.strip(), "input", None
+
+    manager = get_cookie_manager()
+    if account_id:
+        # 自检需要能读取已标记 expired 的账号，因此不限制 status。
+        cookie = AccountRepository.get_cookie_data(account_id, "bilibili")
+        if not cookie:
+            raise HTTPException(status_code=404, detail="B站账号不存在")
+        return cookie, "account", account_id
+
+    account = manager.get_active_account("bilibili")
+    if account:
+        return account.cookie_data, "pool", account.account_id
+    return "", "none", None
+
+
+@router.post("/bilibili/cookie/check")
+def check_bilibili_cookie_endpoint(req: BilibiliCookieCheckRequest | None = None):
+    """B站 Cookie 自检：判断 Cookie 是否仍处于登录态，并把结果写回账号状态。"""
+    req = req or BilibiliCookieCheckRequest()
+    cookie, source, account_id = _resolve_bilibili_cookie(req.cookie_string, req.account_id)
+    proxy = normalize_download_proxy(get_app_config().bilibili_proxy)
+    result = check_bilibili_cookie(cookie, proxy=proxy)
+
+    if account_id and result.status in ("valid", "expired"):
+        get_cookie_manager().mark_account_status("bilibili", account_id, "active" if result.valid else "expired")
+    persist_nickname("bilibili", account_id, result.nickname)
+
+    return {"status": "success", "source": source, "result": result.to_dict()}
 
 
 @router.delete("/bilibili/accounts/{account_id}")

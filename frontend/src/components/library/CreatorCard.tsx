@@ -8,6 +8,7 @@ interface CreatorCardProps {
     nickname?: string;
     auto_sync?: boolean | number;
     asset_count?: number;
+    downloaded_videos_count?: number;
     transcript_completed_count?: number;
   };
   isSyncing: boolean;
@@ -25,6 +26,9 @@ export function CreatorCard({
   onSync,
   onMore,
 }: CreatorCardProps) {
+  // 进度以真正下载到本地的视频为分母，避免“只有元数据”时永远显示 0%。
+  const downloaded = creator.downloaded_videos_count ?? creator.asset_count ?? 0;
+  const progress = downloaded > 0 ? ((creator.transcript_completed_count || 0) / downloaded) * 100 : 0;
   return (
     <motion.div
       layout
@@ -66,7 +70,7 @@ export function CreatorCard({
         <div className="w-full h-1.5 bg-black/5 dark:bg-white/10 rounded-full overflow-hidden">
           <div 
             className="h-full bg-[var(--color-rust)] rounded-full transition-all duration-500 ease-out" 
-            style={{ width: `${Math.min(100, creator.asset_count ? ((creator.transcript_completed_count || 0) / creator.asset_count) * 100 : 0)}%` }}
+            style={{ width: `${Math.min(100, progress)}%` }}
           />
         </div>
       </div>

@@ -134,6 +134,25 @@ def update_current_video(task_id: str, video_title: str) -> None:
             _last_activity[task_id] = time.monotonic()
 
 
+def set_current_video(task_id: str, video_title: str, index: int | None = None) -> None:
+    """设置当前视频标题，但不增加已处理计数。
+
+    与 :func:`update_current_video` 的区别：yt-dlp 的进度回调会对同一个视频
+    触发很多次，这里只在标题变化时重置单视频进度，并用 yt-dlp 给出的
+    playlist_index 校正序号。
+    """
+    with _lock:
+        progress = _download_progress.get(task_id)
+        if progress and progress.download_progress:
+            dp = progress.download_progress
+            if dp.current_video != video_title:
+                dp.current_video = video_title
+                dp.current_video_progress = 0.0
+            if index is not None and index > 0:
+                dp.current_index = index
+            _last_activity[task_id] = time.monotonic()
+
+
 def update_video_progress(task_id: str, progress_value: float) -> None:
     """更新当前视频的下载进度 (0-100)。"""
     with _lock:

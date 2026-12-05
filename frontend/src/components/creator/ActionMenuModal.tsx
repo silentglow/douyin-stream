@@ -1,6 +1,6 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import {
-  FileText, EyeOff, Eye, Star, Download, ExternalLink, FolderOpen, Trash2
+  FileText, EyeOff, Eye, Star, Download, ExternalLink, FolderOpen, Trash2, RotateCcw
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { Asset } from '@/types';
@@ -15,6 +15,7 @@ interface ActionMenuModalProps {
   onViewFile: (asset: Asset) => void;
   onBrowseFolder: (asset: Asset) => void;
   onDeleteAsset: (asset: Asset) => void;
+  onRetranscribe: (asset: Asset) => void;
 }
 
 export function ActionMenuModal({
@@ -27,7 +28,12 @@ export function ActionMenuModal({
   onViewFile,
   onBrowseFolder,
   onDeleteAsset,
+  onRetranscribe,
 }: ActionMenuModalProps) {
+  const canRetranscribe =
+    !!asset &&
+    (asset.video_status === 'downloaded' || asset.video_status === 'archived') &&
+    asset.transcript_status !== 'running';
   return (
     <AnimatePresence>
       {asset && (
@@ -56,6 +62,19 @@ export function ActionMenuModal({
                   <FileText className="w-4 h-4 text-[var(--color-rust)]" />
                   <span className="text-[14px] text-[var(--color-bone)] group-hover:text-[var(--color-rust)] transition-colors">查看转写</span>
                 </button>
+              )}
+              {canRetranscribe && (
+                <button onClick={() => onRetranscribe(asset)} className="w-full flex items-center gap-4 px-5 py-3.5 hover:bg-black/[0.02] dark:hover:bg-white/[0.03] transition-colors text-left border-b border-[var(--color-hairline-faint)] group">
+                  <RotateCcw className="w-4 h-4 text-[var(--color-rust)]" />
+                  <span className="text-[14px] text-[var(--color-bone)] group-hover:text-[var(--color-rust)] transition-colors">
+                    {asset.transcript_status === 'completed' ? '重新转写（覆盖现有文稿）' : '重新转写'}
+                  </span>
+                </button>
+              )}
+              {asset && asset.video_status !== 'downloaded' && asset.video_status !== 'archived' && (
+                <div className="px-5 py-3 text-[12px] text-amber-600 dark:text-amber-400 border-b border-[var(--color-hairline-faint)]">
+                  视频尚未下载到本地，暂不能转写。回到顶部点「继续下载」补齐后即可转写。
+                </div>
               )}
               <button onClick={(e) => onToggleRead(asset, e)} className="w-full flex items-center gap-4 px-5 py-3.5 hover:bg-black/[0.02] dark:hover:bg-white/[0.03] transition-colors text-left border-b border-[var(--color-hairline-faint)] group">
                 {asset.is_read ? <EyeOff className="w-4 h-4 text-[var(--color-ash)]" /> : <Eye className="w-4 h-4 text-[var(--color-rust)]" />}

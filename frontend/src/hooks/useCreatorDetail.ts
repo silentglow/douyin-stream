@@ -4,29 +4,48 @@ import { useStore } from '@/store/useStore';
 import {
   getAssetsByCreator, getAssetTranscript, markAsset, deleteAsset, bulkDeleteAssets, bulkMarkAssets,
   exportTranscripts, triggerCreatorDownload, getAssetFileUrl, browseAssetFolder,
+  triggerCreatorTranscribe, retranscribeAsset,
 } from '@/lib/api';
-import type { FolderBrowseResult } from '@/lib/api';
+import type { FolderBrowseResult, CreatorSyncMode } from '@/lib/api';
 import type { Asset } from '@/types';
 import { toast } from 'sonner';
 import { FULL_SYNC_CONFIRM } from '@/lib/format';
+
+/** 视频是否已经真正落到磁盘（archived 表示转写后源视频已归档）。 */
+function isDownloadedAsset(asset: Asset): boolean {
+  return asset.video_status === 'downloaded' || asset.video_status === 'archived';
+}
+
+function isPendingTranscribe(asset: Asset): boolean {
+  if (!isDownloadedAsset(asset)) return false;
+  return (
+    asset.transcript_status === 'pending' ||
+    asset.transcript_status === 'none' ||
+    asset.transcript_status === 'running'
+  );
+}
 
 export function useCreatorDetail() {
   const { creatorUid } = useParams<{ creatorUid: string }>();
   const navigate = useNavigate();
   const location = useLocation();
   const creators = useStore((s) => s.creators);
+  const lastCompletedTaskTime = useStore((s) => s.lastCompletedTaskTime);
   const openAssetId = (location.state as { openAssetId?: string } | null)?.openAssetId;
 
   const [assets, setAssets] = useState<Asset[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
   const [viewingAsset, setViewingAsset] = useState<Asset | null>(null);
   const [transcriptContent, setTranscriptContent] = useState('');
   const [transcriptLoading, setTranscriptLoading] = useState(false);
   const [selectedAssets, setSelectedAssets] = useState<Set<string>>(new Set());
   const [actionMenuAsset, setActionMenuAsset] = useState<Asset | null>(null);
   const [bulkMode, setBulkMode] = useState(false);
-  const [tabFilter, setTabFilter] = useState<'all' | 'completed' | 'starred' | 'failed'>('all');
+  const [tabFilter, setTabFilter] = useState<
+    'all' | 'downloaded' | 'notDownloaded' | 'completed' | 'pending' | 'failed' | 'starred'
+  >('all');
 
   const [folderBrowser, setFolderBrowser] = useState<{
     open: boolean; assetId: string; assetTitle: string; data: FolderBrowseResult | null; loading: boolean;
@@ -95,16 +114,68 @@ export function useCreatorDetail() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [creatorUid]);
 
-  const handleSync = useCallback(async (mode: 'incremental' | 'full' = 'incremental') => {
+  // 任意任务完成后（下载/转写），刷新当前创作者的素材列表，让状态实时对齐。
+  useEffect(() => {
+    if (!creatorUid || lastCompletedTaskTime === 0) return;
+    let cancelled = false;
+    getAssetsByCreator(decodeURIComponent(creatorUid))
+      .then((data) => { if (!cancelled) setAssets(data); })
+      .catch(() => { /* 静默失败，保留当前列表 */ });
+    return () => { cancelled = true; };
+  }, [creatorUid, lastCompletedTaskTime]);
+
+  const handleSync = useCallback(async (mode: CreatorSyncMode = 'incremental') => {
     if (!creatorUid || syncing) return;
     if (mode === 'full' && !window.confirm(FULL_SYNC_CONFIRM)) return;
     setSyncing(true);
     try {
       await triggerCreatorDownload(decodeURIComponent(creatorUid), mode);
-      toast.success(mode === 'full' ? '全量同步任务已派发' : '同步任务已派发');
+      toast.success(
+        mode === 'full' ? '全量同步任务已派发'
+          : mode === 'missing' ? '补下未下载任务已派发'
+            : '同步任务已派发',
+      );
     } catch { /* api interceptor handles toast */ }
     finally { setSyncing(false); }
   }, [creatorUid, syncing]);
+
+  /** 对当前创作者所有“已下载但未完成”的素材派发转写（不重新下载）。 */
+  const handleRetranscribeCreator = useCallback(async () => {
+    if (!creatorUid || transcribing) return;
+    setTranscribing(true);
+    try {
+      const res = await triggerCreatorTranscribe(decodeURIComponent(creatorUid));
+      if (!res.file_count) {
+        toast.info('没有可转写的已下载素材', {
+          description: '尚未下载的视频请先点「继续下载」补齐。',
+        });
+        return;
+      }
+      toast.success(`已派发转写：${res.file_count} 个文件`);
+    } catch {
+      /* api interceptor handles toast */
+    } finally {
+      setTranscribing(false);
+    }
+  }, [creatorUid, transcribing]);
+
+  /** 对单条素材重新派发转写（失败或未完成时可用）。 */
+  const handleRetranscribeAsset = useCallback(async (asset: Asset) => {
+    try {
+      await retranscribeAsset(asset.asset_id);
+      setAssets((prev) =>
+        prev.map((a) =>
+          a.asset_id === asset.asset_id
+            ? { ...a, transcript_status: 'pending', transcript_last_error: null, transcript_error_type: null }
+            : a,
+        ),
+      );
+      toast.success('已派发重新转写');
+      setActionMenuAsset(null);
+    } catch {
+      toast.error('重新转写失败');
+    }
+  }, []);
 
   const handleToggleStar = useCallback(async (asset: Asset, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -208,15 +279,29 @@ export function useCreatorDetail() {
 
   const filteredAssets = useMemo(() => {
     if (tabFilter === 'all') return assets;
+    if (tabFilter === 'downloaded') return assets.filter(isDownloadedAsset);
+    if (tabFilter === 'notDownloaded') return assets.filter((a) => !isDownloadedAsset(a));
     if (tabFilter === 'completed') return assets.filter((a) => a.transcript_status === 'completed');
+    if (tabFilter === 'pending') return assets.filter(isPendingTranscribe);
+    if (tabFilter === 'failed') return assets.filter((a) => isDownloadedAsset(a) && a.transcript_status === 'failed');
     if (tabFilter === 'starred') return assets.filter((a) => a.is_starred);
-    if (tabFilter === 'failed') return assets.filter((a) => a.transcript_status === 'failed');
     return assets;
   }, [assets, tabFilter]);
 
   const completedCount = assets.filter((a) => a.transcript_status === 'completed').length;
+  const pendingCount = assets.filter(isPendingTranscribe).length;
   const starredCount = assets.filter((a) => a.is_starred).length;
-  const failedCount = assets.filter((a) => a.transcript_status === 'failed').length;
+  const failedCount = assets.filter((a) => isDownloadedAsset(a) && a.transcript_status === 'failed').length;
+  const notDownloadedCount = assets.filter((a) => !isDownloadedAsset(a)).length;
+  const downloadedCount = assets.filter(isDownloadedAsset).length;
+  // 「全部转写」真正会处理的：已下载但未完成（pending/none/failed），不含正在转写的。
+  const transcribeableCount = assets.filter(
+    (a) =>
+      isDownloadedAsset(a) &&
+      (a.transcript_status === 'pending' ||
+        a.transcript_status === 'none' ||
+        a.transcript_status === 'failed'),
+  ).length;
 
   return {
     creatorUid,
@@ -225,6 +310,7 @@ export function useCreatorDetail() {
     setAssets,
     loading,
     syncing,
+    transcribing,
     viewingAsset,
     setViewingAsset,
     transcriptContent,
@@ -245,6 +331,8 @@ export function useCreatorDetail() {
     creator,
     handleViewTranscript,
     handleSync,
+    handleRetranscribeCreator,
+    handleRetranscribeAsset,
     handleToggleStar,
     handleToggleRead,
     handleDeleteAsset,
@@ -258,7 +346,11 @@ export function useCreatorDetail() {
     toggleAssetSelection,
     filteredAssets,
     completedCount,
+    pendingCount,
     starredCount,
     failedCount,
+    notDownloadedCount,
+    downloadedCount,
+    transcribeableCount,
   };
 }

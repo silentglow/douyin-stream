@@ -87,3 +87,39 @@ def test_cookie_check_endpoint(mock_check):
     assert body["source"] == "input"
     assert body["result"]["valid"] is True
     assert body["result"]["nickname"] == "测试"
+
+
+@patch("media_tools.accounts.repository.persist_nickname")
+@patch("media_tools.core.cookie_manager.get_cookie_manager")
+@patch("media_tools.douyin.core.cookie_check.check_douyin_cookie", new_callable=AsyncMock)
+def test_cookie_check_persists_nickname_for_account(mock_check, mock_get_manager, mock_persist):
+    from media_tools.douyin.core.cookie_check import DouyinCookieCheckResult
+
+    mock_get_manager.return_value.get_cookie.return_value = "sessionid=abc; UIFID=x"
+    mock_check.return_value = DouyinCookieCheckResult(True, "valid", "Cookie 有效", 200, nickname="测试昵称")
+
+    client = TestClient(app)
+    response = client.post("/api/v1/douyin/cookie/check", json={"account_id": "acc-1"})
+
+    assert response.status_code == 200
+    mock_persist.assert_called_once_with("douyin", "acc-1", "测试昵称")
+
+
+@patch("media_tools.api.routers.settings.persist_nickname")
+@patch("media_tools.douyin.core.cookie_check.check_douyin_cookie", new_callable=AsyncMock)
+@patch("media_tools.api.routers.settings.AccountRepository.create")
+def test_add_douyin_account_fetches_nickname(mock_create, mock_check, mock_persist):
+    from media_tools.douyin.core.cookie_check import DouyinCookieCheckResult
+
+    mock_check.return_value = DouyinCookieCheckResult(True, "valid", "Cookie 有效", 200, nickname="新账号")
+
+    client = TestClient(app)
+    response = client.post(
+        "/api/v1/settings/douyin",
+        json={"cookie_string": "sessionid=abc; UIFID=x", "remark": ""},
+    )
+
+    assert response.status_code == 200
+    account_id = response.json()["account_id"]
+    mock_create.assert_called_once()
+    mock_persist.assert_called_once_with("douyin", account_id, "新账号")

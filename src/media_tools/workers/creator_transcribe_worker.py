@@ -78,7 +78,7 @@ def _discover_creator_files(uid: str) -> tuple[list[str], list[str]]:
                 f"""SELECT asset_id, creator_uid, {source_url_select} video_path
                     FROM media_assets
                     WHERE creator_uid = ?
-                      AND video_status IN ('downloaded', 'pending')
+                      AND video_status = 'downloaded'
                       AND transcript_status IN ('pending', 'none', 'failed')
                     """,
                 (uid,),

@@ -109,11 +109,11 @@ def _get_creator_folder_name(creator: dict) -> str:
     return deduped[0] if deduped else uid
 
 
-def _get_cached_creator_disk_counts(folder_name: str) -> dict[str, int]:
+def _get_cached_creator_disk_counts(folder_name: str, *, refresh: bool = False) -> dict[str, int]:
     now = time.monotonic()
     with _disk_counts_lock:
         hit = _disk_counts_cache.get(folder_name)
-        if hit and hit[0] > now:
+        if hit and hit[0] > now and not refresh:
             return dict(hit[1])
 
     counts = _scan_creator_disk_counts(folder_name)
@@ -138,6 +138,7 @@ class BulkAutoSyncRequest(BaseModel):
 def list_creators(
     limit: int | None = Query(default=None, ge=1, le=500),
     offset: int | None = Query(default=None, ge=0),
+    refresh: bool = False,
 ):
     limit = resolve_query_value(limit, 500)
     offset = resolve_query_value(offset, 0)
@@ -145,7 +146,7 @@ def list_creators(
         creators = CreatorRepository.list_with_stats(limit=limit, offset=offset)
         for creator in creators:
             folder_name = _get_creator_folder_name(creator)
-            creator.update(_get_cached_creator_disk_counts(folder_name))
+            creator.update(_get_cached_creator_disk_counts(folder_name, refresh=refresh))
         return creators
     except sqlite3.Error:
         logger.exception("list_creators failed")

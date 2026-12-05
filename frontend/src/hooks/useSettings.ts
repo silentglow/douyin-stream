@@ -10,6 +10,7 @@ import {
   deleteDouyinAccount,
   updateDouyinAccountRemark,
   checkDouyinCookie,
+  checkBilibiliCookie,
   addBilibiliAccount,
   deleteBilibiliAccount,
   updateBilibiliAccountRemark,
@@ -25,7 +26,7 @@ import {
   deleteSchedule,
 } from '@/lib/api';
 import type { ScheduleTask } from '@/types';
-import type { DouyinCookieCheckResult } from '@/services/settings';
+import type { CookieCheckResult } from '@/services/settings';
 
 export function useSettings() {
   const settings = useStore((state) => state.settings);
@@ -77,10 +78,16 @@ export function useSettings() {
   const [qwenStatusError, setQwenStatusError] = useState('');
 
   // 抖音 Cookie 自检
-  const [douyinCookieChecks, setDouyinCookieChecks] = useState<Record<string, DouyinCookieCheckResult>>({});
+  const [douyinCookieChecks, setDouyinCookieChecks] = useState<Record<string, CookieCheckResult>>({});
   const [checkingDouyinId, setCheckingDouyinId] = useState<string | null>(null);
-  const [douyinInputCheck, setDouyinInputCheck] = useState<DouyinCookieCheckResult | null>(null);
+  const [douyinInputCheck, setDouyinInputCheck] = useState<CookieCheckResult | null>(null);
   const [isCheckingDouyinInput, setIsCheckingDouyinInput] = useState(false);
+
+  // B站 Cookie 自检
+  const [bilibiliCookieChecks, setBilibiliCookieChecks] = useState<Record<string, CookieCheckResult>>({});
+  const [checkingBilibiliId, setCheckingBilibiliId] = useState<string | null>(null);
+  const [bilibiliInputCheck, setBilibiliInputCheck] = useState<CookieCheckResult | null>(null);
+  const [isCheckingBilibiliInput, setIsCheckingBilibiliInput] = useState(false);
 
   // Scheduler
   const [schedules, setSchedules] = useState<ScheduleTask[]>([]);
@@ -224,12 +231,14 @@ export function useSettings() {
       setDouyinCookieChecks((prev) => ({ ...prev, [id]: res.result }));
       if (res.result.valid) toast.success(res.result.message);
       else toast.error(res.result.message);
+      // 后端会把检测到的昵称写回账号，刷新以更新账号名称
+      if (res.result.valid) await refreshSettings(true);
     } catch {
       toast.error('检测失败，请稍后重试');
     } finally {
       setCheckingDouyinId(null);
     }
-  }, []);
+  }, [refreshSettings]);
 
   const handleCheckDouyinInput = useCallback(async () => {
     const ck = douyinCookie.trim();
@@ -249,6 +258,85 @@ export function useSettings() {
 
   // 输入框内容变化时清除上一次的检测结果
   useEffect(() => { setDouyinInputCheck(null); }, [douyinCookie]);
+
+  const handleCheckBilibiliCookie = useCallback(async (id: string) => {
+    setCheckingBilibiliId(id);
+    try {
+      const res = await checkBilibiliCookie({ account: id });
+      setBilibiliCookieChecks((prev) => ({ ...prev, [id]: res.result }));
+      if (res.result.valid) toast.success(res.result.message);
+      else toast.error(res.result.message);
+      // 后端会把检测结果写回账号状态，刷新以更新状态徽标
+      await refreshSettings(true);
+    } catch {
+      toast.error('检测失败，请稍后重试');
+    } finally {
+      setCheckingBilibiliId(null);
+    }
+  }, [refreshSettings]);
+
+  const handleCheckBilibiliInput = useCallback(async () => {
+    const ck = bilibiliCookie.trim();
+    if (!ck) return;
+    setIsCheckingBilibiliInput(true);
+    try {
+      const res = await checkBilibiliCookie({ cookie: ck });
+      setBilibiliInputCheck(res.result);
+      if (res.result.valid) toast.success(res.result.message);
+      else toast.error(res.result.message);
+    } catch {
+      toast.error('检测失败，请稍后重试');
+    } finally {
+      setIsCheckingBilibiliInput(false);
+    }
+  }, [bilibiliCookie]);
+
+  // 输入框内容变化时清除上一次的检测结果
+  useEffect(() => { setBilibiliInputCheck(null); }, [bilibiliCookie]);
+
+  // 老账号没有昵称时静默补一次，让设置页能显示平台昵称而不是"账号 N"。
+  const nicknameBackfillRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!settings) return;
+    const targets = [
+      ...(settings.bilibili_accounts || []).map((a) => ({ platform: 'bilibili' as const, account: a })),
+      ...(settings.douyin_accounts || []).map((a) => ({ platform: 'douyin' as const, account: a })),
+    ].filter(
+      ({ platform, account }) =>
+        account.status === 'active' &&
+        !account.nickname &&
+        !account.remark &&
+        !nicknameBackfillRef.current.has(`${platform}:${account.id}`)
+    );
+    if (targets.length === 0) return;
+
+    let cancelled = false;
+    const run = async () => {
+      let changed = false;
+      for (const { platform, account } of targets) {
+        nicknameBackfillRef.current.add(`${platform}:${account.id}`);
+        try {
+          const res =
+            platform === 'bilibili'
+              ? await checkBilibiliCookie({ account: account.id })
+              : await checkDouyinCookie({ account: account.id });
+          if (platform === 'bilibili') {
+            setBilibiliCookieChecks((prev) => ({ ...prev, [account.id]: res.result }));
+          } else {
+            setDouyinCookieChecks((prev) => ({ ...prev, [account.id]: res.result }));
+          }
+          // B站检测会把有效/过期写回账号状态，需要刷新徽标；昵称写回也需要刷新。
+          if (res.result.nickname) changed = true;
+          if (platform === 'bilibili' && (res.result.valid || res.result.status === 'expired')) changed = true;
+        } catch {
+          // 静默失败：下次进入设置页再试
+        }
+      }
+      if (changed && !cancelled) await refreshSettings(true);
+    };
+    void run();
+    return () => { cancelled = true; };
+  }, [settings, refreshSettings]);
 
   const handleAddDouyin = useCallback(async () => {
     if (!douyinCookie.trim()) return;
@@ -511,6 +599,12 @@ export function useSettings() {
     handleCheckDouyinInput,
     handleAddBilibili,
     handleDeleteBilibili,
+    bilibiliCookieChecks,
+    checkingBilibiliId,
+    bilibiliInputCheck,
+    isCheckingBilibiliInput,
+    handleCheckBilibiliCookie,
+    handleCheckBilibiliInput,
     handleAddYoutube,
     handleDeleteYoutube,
     handleToggleAutoTranscribe,

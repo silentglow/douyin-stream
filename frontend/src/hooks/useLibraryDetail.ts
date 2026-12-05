@@ -2,8 +2,10 @@ import { useMemo, useState, useCallback, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useStore } from '@/store/useStore';
 import {
-  addCreator, deleteCreator, triggerCreatorDownload, toggleCreatorAutoSync, bulkSetCreatorAutoSync, refollowCreator,
+  addCreator, deleteCreator, triggerCreatorDownload, triggerCreatorTranscribe,
+  toggleCreatorAutoSync, bulkSetCreatorAutoSync, refollowCreator,
 } from '@/lib/api';
+import type { CreatorSyncMode } from '@/lib/api';
 import { selectFolder, scanDirectory, triggerLocalTranscribe } from '@/lib/api';
 import { toast } from 'sonner';
 import { FULL_SYNC_CONFIRM } from '@/lib/format';
@@ -105,7 +107,7 @@ export function useLibraryDetail() {
     finally { setIsAdding(false); }
   }, [newUrl, storeFetchCreators]);
 
-  const handleSync = useCallback(async (uid: string, e: { stopPropagation: () => void } | React.MouseEvent, mode: 'incremental' | 'full' = 'incremental') => {
+  const handleSync = useCallback(async (uid: string, e: { stopPropagation: () => void } | React.MouseEvent, mode: CreatorSyncMode = 'incremental') => {
     e.stopPropagation();
     if (syncingIds.has(uid)) return;
     if (mode === 'full' && !window.confirm(FULL_SYNC_CONFIRM)) {
@@ -114,12 +116,30 @@ export function useLibraryDetail() {
     setSyncingIds((prev) => new Set(prev).add(uid));
     try {
       await triggerCreatorDownload(uid, mode);
-      toast.success(mode === 'full' ? '全量同步任务已派发' : '同步任务已派发');
+      toast.success(
+        mode === 'full' ? '全量同步任务已派发'
+          : mode === 'missing' ? '补下未下载任务已派发'
+            : '同步任务已派发',
+      );
     } catch { /* api interceptor handles toast */ }
     finally {
       setSyncingIds((prev) => { const next = new Set(prev); next.delete(uid); return next; });
     }
   }, [syncingIds]);
+
+  /** 转写该创作者所有“已下载但未完成”的素材（不会重新下载视频）。 */
+  const handleTranscribeCreator = useCallback(async (uid: string) => {
+    try {
+      const res = await triggerCreatorTranscribe(uid);
+      if (!res.file_count) {
+        toast.info('没有可转写的已下载素材', {
+          description: '先把视频下载到本地，再点「全部转写」。',
+        });
+        return;
+      }
+      toast.success(`已派发转写：${res.file_count} 个文件`);
+    } catch { /* api interceptor handles toast */ }
+  }, []);
 
   const toRemoveTarget = useCallback((uid: string): RemoveTarget | null => {
     const creator = allCreators.find((c) => c.uid === uid);
@@ -414,6 +434,7 @@ export function useLibraryDetail() {
     filteredCreators,
     handleAddCreator,
     handleSync,
+    handleTranscribeCreator,
     handleDeleteCreator,
     executeRemove,
     openBulkRemove,

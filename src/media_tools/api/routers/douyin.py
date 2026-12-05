@@ -76,10 +76,10 @@ class CookieCheckRequest(BaseModel):
     account_id: str | None = None
 
 
-def _resolve_douyin_cookie(cookie_string: str | None, account_id: str | None) -> tuple[str, str]:
-    """确定要自检的 Cookie 及其来源。"""
+def _resolve_douyin_cookie(cookie_string: str | None, account_id: str | None) -> tuple[str, str, str | None]:
+    """确定要自检的 Cookie、来源以及对应的账号 ID。"""
     if cookie_string and cookie_string.strip():
-        return cookie_string.strip(), "input"
+        return cookie_string.strip(), "input", None
 
     from media_tools.core.cookie_manager import get_cookie_manager
     from media_tools.douyin.core.config_mgr import get_config
@@ -89,17 +89,17 @@ def _resolve_douyin_cookie(cookie_string: str | None, account_id: str | None) ->
         cookie = manager.get_cookie("douyin", account_id=account_id)
         if not cookie:
             raise HTTPException(status_code=404, detail="抖音账号不存在或已停用")
-        return cookie, "account"
+        return cookie, "account", account_id
 
-    cookie = manager.get_cookie("douyin")
-    if cookie:
-        return cookie, "pool"
+    account = manager.get_active_account("douyin")
+    if account and account.cookie_data:
+        return account.cookie_data, "pool", account.account_id
 
     cookie = get_config().get_cookie()
     if cookie:
-        return cookie, "config"
+        return cookie, "config", None
 
-    return "", "none"
+    return "", "none", None
 
 
 @router.post("/cookie/check")
@@ -108,8 +108,12 @@ async def check_cookie(req: CookieCheckRequest | None = None):
     from media_tools.douyin.core.cookie_check import check_douyin_cookie
 
     req = req or CookieCheckRequest()
-    cookie, source = _resolve_douyin_cookie(req.cookie_string, req.account_id)
+    cookie, source, account_id = _resolve_douyin_cookie(req.cookie_string, req.account_id)
     result = await check_douyin_cookie(cookie)
+    if account_id and result.valid:
+        from media_tools.accounts.repository import persist_nickname
+
+        persist_nickname("douyin", account_id, result.nickname)
     return {"status": "success", "source": source, "result": result.to_dict()}
 
 

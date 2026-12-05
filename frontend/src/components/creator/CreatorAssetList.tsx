@@ -12,6 +12,30 @@ export function StatusLabel({
   error?: string | null;
   videoStatus?: string;
 }) {
+  // 视频还没真正落到磁盘（只有元数据）时，不能显示成“待转写”，否则会让人以为
+  // 只差转写这一步。corrupt_file 单独区分，方便定位坏文件。
+  if (videoStatus && videoStatus !== 'downloaded' && videoStatus !== 'archived') {
+    if (videoStatus === 'corrupt_file') {
+      return (
+        <span
+          title="视频文件损坏或不完整，需要重新下载"
+          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--color-iron)] px-2 py-0.5 rounded-full bg-[rgba(239,68,68,0.10)]"
+        >
+          <span className="status-dot bg-[var(--color-iron)]" />
+          文件异常
+        </span>
+      );
+    }
+    return (
+      <span
+        title="已登记，但视频尚未下载；同步时会继续下载"
+        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-600 dark:text-amber-400 px-2 py-0.5 rounded-full bg-[rgba(245,158,11,0.10)]"
+      >
+        <span className="status-dot bg-amber-500" />
+        未下载
+      </span>
+    );
+  }
   if (status === 'completed') {
     return (
       <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--color-patina)] px-2 py-0.5 rounded-full bg-[rgba(16,185,129,0.10)]">

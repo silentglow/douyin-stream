@@ -166,6 +166,19 @@ def download_channel_by_url(
     mode_label = "全量" if force else ("增量" if skip_existing else "强制")
     logger.info(f"[YouTube下载] 开始 {mode_label} 下载: {url[:80]}..." + (f" (task={task_id})" if task_id else ""))
 
+    def _entry_extra(d: dict) -> DownloadProgress:
+        """提取当前条目的标题/序号，供进度展示区分视频。"""
+        entry = d.get("info") or {}
+        meta: DownloadProgress = {}
+        title = entry.get("title")
+        if title:
+            meta["title"] = str(title)
+        for key in ("id", "playlist_index", "playlist_count"):
+            value = entry.get(key)
+            if isinstance(value, int):
+                meta[key] = value
+        return meta
+
     def hook(d: dict):
         nonlocal uploader_info
 
@@ -192,7 +205,7 @@ def download_channel_by_url(
             p = (downloaded / total) if total else 0.0
             progress_msg = "下载中"
 
-            extra_info: DownloadProgress = {}
+            extra_info: DownloadProgress = {"status": status, **_entry_extra(d)}
             if total > 0:
                 extra_info["total_bytes"] = total
                 extra_info["downloaded_bytes"] = downloaded
@@ -213,8 +226,9 @@ def download_channel_by_url(
             else:
                 progress_cb(min(max(p, 0.0), 1.0), progress_msg)
         elif status == "finished":
+            finished_info: DownloadProgress = {"status": status, **_entry_extra(d)}
             if param_count >= 3:
-                progress_cb(1.0, "下载完成", {})
+                progress_cb(1.0, "下载完成", finished_info)
             else:
                 progress_cb(1.0, "下载完成")
 

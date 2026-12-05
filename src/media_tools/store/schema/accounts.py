@@ -11,7 +11,8 @@ def create_table(conn: sqlite3.Connection) -> None:
         last_used TIMESTAMP,
         create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         remark TEXT DEFAULT '',
-        auth_state_path TEXT DEFAULT ''
+        auth_state_path TEXT DEFAULT '',
+        nickname TEXT DEFAULT ''
     )
     """)
 

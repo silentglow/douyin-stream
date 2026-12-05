@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +9,7 @@ from unittest.mock import patch
 from f2.apps.bark.utils import ClientConfManager as BarkClientConfManager
 
 from media_tools.douyin.core.f2_helper import get_f2_kwargs
-from media_tools.platform.douyin import _prepare_f2_temp_dir
+from media_tools.platform.douyin import _ensure_f2_download_root, _reset_f2_download_tasks
 
 
 class F2HelperTests(unittest.TestCase):
@@ -102,18 +103,48 @@ class F2HelperTests(unittest.TestCase):
         self.assertEqual(kwargs["headers"]["X-F2"], "1")
         self.assertFalse(BarkClientConfManager.enable_bark())
 
-    def test_prepare_f2_temp_dir_recreates_staging_root(self) -> None:
+    def test_ensure_f2_download_root_preserves_in_progress_downloads(self) -> None:
+        """并发同步时不能清空共享下载根目录，否则会删掉别人的 .tmp。"""
         with tempfile.TemporaryDirectory() as tmp_dir:
             downloads_path = Path(tmp_dir) / "downloads"
-            stale_root = downloads_path / "douyin"
-            (stale_root / "post").mkdir(parents=True)
-            (stale_root / "post" / "stale.tmp").write_text("stale", encoding="utf-8")
+            root = downloads_path / "douyin"
+            (root / "post" / "creator").mkdir(parents=True)
+            in_progress = root / "post" / "creator" / "123_video.tmp"
+            in_progress.write_text("partial", encoding="utf-8")
 
-            prepared = _prepare_f2_temp_dir(downloads_path)
+            prepared = _ensure_f2_download_root(downloads_path)
 
-            self.assertEqual(prepared, stale_root)
+            self.assertEqual(prepared, root)
             self.assertTrue(prepared.exists())
-            self.assertEqual(list(prepared.iterdir()), [])
+            self.assertTrue(in_progress.exists())
+
+    def test_reset_f2_download_tasks_cancels_pending_and_clears(self) -> None:
+        """F2 失败后残留的任务必须清掉，否则后续 gather 会重抛旧异常。"""
+
+        class FakeDownloader:
+            def __init__(self, tasks: list[asyncio.Future]) -> None:
+                self.download_tasks = tasks
+
+        class FakeHandler:
+            def __init__(self, tasks: list[asyncio.Future]) -> None:
+                self.downloader = FakeDownloader(tasks)
+
+        async def scenario() -> tuple[FakeHandler, asyncio.Task]:
+            async def pending() -> None:
+                await asyncio.sleep(60)
+
+            task = asyncio.create_task(pending())
+            done = asyncio.get_running_loop().create_future()
+            done.set_result(None)
+            handler = FakeHandler([task, done])
+
+            await _reset_f2_download_tasks(handler)
+            return handler, task
+
+        handler, task = asyncio.run(scenario())
+
+        self.assertEqual(handler.downloader.download_tasks, [])
+        self.assertTrue(task.cancelled())
 
 
 if __name__ == "__main__":

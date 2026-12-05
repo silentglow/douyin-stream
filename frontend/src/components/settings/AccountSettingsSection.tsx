@@ -3,7 +3,7 @@ import { Users, KeyRound } from 'lucide-react';
 import { SettingsGroup, SettingsItem } from '@/components/settings/SettingsLayout';
 import { AccountExpandable } from '@/components/settings/AccountExpandable';
 import type { SettingsPayload } from '@/store/slices/settingsSlice';
-import type { DouyinCookieCheckResult } from '@/services/settings';
+import type { CookieCheckResult } from '@/services/settings';
 
 interface ConfirmDeletePayload {
   type: string;
@@ -24,9 +24,9 @@ interface AccountSettingsSectionProps {
   editingRemarkDouyin: { id: string } | null;
   setEditingRemarkDouyin: (v: { id: string } | null) => void;
   handleAddDouyin: () => void;
-  douyinCookieChecks: Record<string, DouyinCookieCheckResult>;
+  douyinCookieChecks: Record<string, CookieCheckResult>;
   checkingDouyinId: string | null;
-  douyinInputCheck: DouyinCookieCheckResult | null;
+  douyinInputCheck: CookieCheckResult | null;
   isCheckingDouyinInput: boolean;
   handleCheckDouyinCookie: (id: string) => void;
   handleCheckDouyinInput: () => void;
@@ -42,6 +42,12 @@ interface AccountSettingsSectionProps {
   bilibiliCookieError: string;
   setBilibiliCookieError: (v: string) => void;
   handleAddBilibili: () => void;
+  bilibiliCookieChecks: Record<string, CookieCheckResult>;
+  checkingBilibiliId: string | null;
+  bilibiliInputCheck: CookieCheckResult | null;
+  isCheckingBilibiliInput: boolean;
+  handleCheckBilibiliCookie: (id: string) => void;
+  handleCheckBilibiliInput: () => void;
   editingRemarkYoutube: { id: string } | null;
   setEditingRemarkYoutube: (v: { id: string } | null) => void;
   youtubeReady: boolean;
@@ -107,6 +113,12 @@ export function AccountSettingsSection({
   bilibiliCookieError,
   setBilibiliCookieError,
   handleAddBilibili,
+  bilibiliCookieChecks,
+  checkingBilibiliId,
+  bilibiliInputCheck,
+  isCheckingBilibiliInput,
+  handleCheckBilibiliCookie,
+  handleCheckBilibiliInput,
   editingRemarkYoutube,
   setEditingRemarkYoutube,
   youtubeReady,
@@ -159,7 +171,7 @@ export function AccountSettingsSection({
           setCookieError={setDouyinCookieError}
           onAdd={handleAddDouyin}
           onDelete={(id) => setConfirmDelete({ type: 'douyin', id, name: '抖音账号' })}
-          douyinCheck={{
+          cookieCheck={{
             byId: douyinCookieChecks,
             checkingId: checkingDouyinId,
             onCheckAccount: handleCheckDouyinCookie,
@@ -201,6 +213,14 @@ export function AccountSettingsSection({
           setCookieError={setBilibiliCookieError}
           onAdd={handleAddBilibili}
           onDelete={(id) => setConfirmDelete({ type: 'bilibili', id, name: 'B站账号' })}
+          cookieCheck={{
+            byId: bilibiliCookieChecks,
+            checkingId: checkingBilibiliId,
+            onCheckAccount: handleCheckBilibiliCookie,
+            inputResult: bilibiliInputCheck,
+            isCheckingInput: isCheckingBilibiliInput,
+            onCheckInput: handleCheckBilibiliInput,
+          }}
           placeholder="粘贴 bilibili Cookie"
           accountType="bilibili"
           editingRemark={editingRemarkBilibili}

@@ -24,7 +24,7 @@ export const createCreatorSlice: StateCreator<StoreState, [], [], CreatorSlice> 
     if (_fetchingCreators) return _fetchingCreators;
     const promise = (async () => {
       try {
-        const data = await getCreators();
+        const data = await getCreators(force);
         if (Array.isArray(data)) {
           set({ creators: data, creatorsLoadedAt: Date.now(), _fetchingCreators: null });
           return data;

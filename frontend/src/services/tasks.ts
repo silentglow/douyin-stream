@@ -62,6 +62,17 @@ export const retryFailedAssets = async (
   return response.data;
 };
 
+export const retranscribeAsset = async (
+  assetId: string,
+  deleteAfter?: boolean,
+  signal?: AbortSignal,
+): Promise<{ task_id: string; status: string; file_count: number }> => {
+  const body: { asset_id: string; delete_after?: boolean } = { asset_id: assetId };
+  if (deleteAfter !== undefined) body.delete_after = deleteAfter;
+  const response = await apiClient.post('/tasks/transcribe/asset', body, { signal });
+  return response.data;
+};
+
 export const setAutoRetry = async (taskId: string, enabled: boolean = true, signal?: AbortSignal): Promise<{ status: string; message: string }> => {
   const response = await apiClient.post(`/tasks/${taskId}/auto-retry?enabled=${enabled}`, null, { signal });
   return response.data;
@@ -114,7 +125,9 @@ export const triggerDownloadBatch = async (videoUrls: string[], signal?: AbortSi
   return response.data;
 };
 
-export const triggerCreatorDownload = async (uid: string, mode: 'incremental' | 'full' = 'incremental', signal?: AbortSignal): Promise<{task_id: string}> => {
+export type CreatorSyncMode = 'incremental' | 'missing' | 'full';
+
+export const triggerCreatorDownload = async (uid: string, mode: CreatorSyncMode = 'incremental', signal?: AbortSignal): Promise<{task_id: string}> => {
   const response = await apiClient.post('/tasks/download/creator', { uid, mode }, { signal });
   return response.data;
 };

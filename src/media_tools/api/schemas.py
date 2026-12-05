@@ -72,11 +72,13 @@ class DownloadBatchRequest(BaseModel):
 
 
 SyncMode = Literal["incremental", "full"]
+# 单创作者同步：missing = 拉完整列表但跳过已下载，只补下缺失的视频
+CreatorSyncMode = Literal["incremental", "missing", "full"]
 
 
 class CreatorDownloadRequest(BaseModel):
     uid: str = Field(min_length=1, max_length=200)
-    mode: SyncMode = "incremental"
+    mode: CreatorSyncMode = "incremental"
     batch_size: int | None = Field(default=None, ge=1, le=1000)
 
 
@@ -147,6 +149,13 @@ class RecoverAwemeTranscribeRequest(BaseModel):
 
 class CreatorTranscribeCleanupRetryRequest(BaseModel):
     task_id: str = Field(min_length=1, max_length=200)
+
+
+class AssetRetranscribeRequest(BaseModel):
+    """对单个已下载素材重新派发转写（不重新下载视频）。"""
+
+    asset_id: str = Field(min_length=1, max_length=200)
+    delete_after: bool | None = None
 
 
 class RetryFailedAssetsRequest(BaseModel):

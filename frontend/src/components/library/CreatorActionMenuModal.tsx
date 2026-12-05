@@ -1,15 +1,17 @@
 import { AnimatePresence, motion } from 'framer-motion';
-import { ExternalLink, RefreshCw, Trash2 } from 'lucide-react';
+import { ExternalLink, RefreshCw, Trash2, Download, FileText } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
 import { openCreatorHomepage, resolveCreatorHomepage } from '@/lib/format';
 import type { Creator } from '@/types';
 
 interface CreatorActionMenuModalProps {
   creator: { uid: string; nickname: string } | null;
-  /** Full creator row when available — used for homepage / platform. */
+  /** Full creator row when available — used for homepage / platform / counts. */
   creatorMeta?: Creator | null;
   onClose: () => void;
   onSync: () => void;
+  onDownloadMissing: () => void;
+  onTranscribe: () => void;
   onFullSync: () => void;
   isAutoSync: boolean;
   onToggleAutoSync: () => void;
@@ -22,6 +24,8 @@ export function CreatorActionMenuModal({
   creatorMeta,
   onClose,
   onSync,
+  onDownloadMissing,
+  onTranscribe,
   onFullSync,
   isAutoSync,
   onToggleAutoSync,
@@ -31,6 +35,10 @@ export function CreatorActionMenuModal({
   const profile = creatorMeta || creator;
   const homepage = profile ? resolveCreatorHomepage(profile) : null;
   const isUnfollowed = creatorMeta?.sync_status === 'unfollowed';
+  const notDownloaded = creatorMeta?.not_downloaded_count || 0;
+  const downloaded = creatorMeta?.downloaded_videos_count || 0;
+  const pendingTranscribe =
+    (creatorMeta?.transcript_pending_count || 0) + (creatorMeta?.transcript_failed_count || 0);
 
   return (
     <AnimatePresence>
@@ -54,7 +62,8 @@ export function CreatorActionMenuModal({
               <div className="eyebrow mb-1">创作者</div>
               <div className="font-sans font-semibold text-[18px] text-[var(--color-bone)] truncate">{creator.nickname}</div>
               <p className="text-[11px] text-[var(--color-smoke)] mt-2 leading-relaxed">
-                同步 = 增量跟进新内容。全量重拉会强制重下全部（含已归档），请尽量避免。
+                下载和转写是两条独立流程：<span className="text-[var(--color-bone)]">下载</span>只把视频抓到本地，
+                <span className="text-[var(--color-bone)]">转写</span>只把本地视频变成文稿。
               </p>
             </div>
             <div>
@@ -92,14 +101,45 @@ export function CreatorActionMenuModal({
               )}
               {!isUnfollowed && (
                 <>
+                  {/* 下载轨道 */}
+                  {notDownloaded > 0 && (
+                    <button
+                      onClick={onDownloadMissing}
+                      className="w-full flex items-center gap-4 px-5 py-4 hover:bg-black/[0.02] dark:hover:bg-white/[0.03] transition-colors text-left border-b border-[var(--color-hairline-faint)] group"
+                    >
+                      <Download className="w-4 h-4 text-[var(--color-rust)]" />
+                      <div className="text-left">
+                        <div className="text-[15px] text-[var(--color-bone)] group-hover:text-[var(--color-rust)] transition-colors">
+                          继续下载（{notDownloaded} 个未下载）
+                        </div>
+                        <div className="text-[11px] text-[var(--color-smoke)] mt-0.5">补齐缺失视频 · 跳过已下载，不会重下</div>
+                      </div>
+                    </button>
+                  )}
                   <button
                     onClick={onSync}
                     className="w-full flex items-center gap-4 px-5 py-4 hover:bg-black/[0.02] dark:hover:bg-white/[0.03] transition-colors text-left border-b border-[var(--color-hairline-faint)] group"
                   >
                     <RefreshCw className="w-4 h-4 text-[var(--color-rust)]" />
                     <div className="text-left">
-                      <div className="text-[15px] text-[var(--color-bone)] group-hover:text-[var(--color-rust)] transition-colors">同步（增量）</div>
-                      <div className="text-[11px] text-[var(--color-smoke)] mt-0.5">只拉上次之后的新视频 · 不重下历史</div>
+                      <div className="text-[15px] text-[var(--color-bone)] group-hover:text-[var(--color-rust)] transition-colors">检查更新（增量）</div>
+                      <div className="text-[11px] text-[var(--color-smoke)] mt-0.5">只拉上次之后的新视频 · 不补历史缺失</div>
+                    </div>
+                  </button>
+                  {/* 转写轨道 */}
+                  <button
+                    onClick={onTranscribe}
+                    disabled={downloaded === 0}
+                    className="w-full flex items-center gap-4 px-5 py-4 hover:bg-black/[0.02] dark:hover:bg-white/[0.03] transition-colors text-left border-b border-[var(--color-hairline-faint)] group disabled:opacity-40"
+                  >
+                    <FileText className="w-4 h-4 text-[var(--color-rust)]" />
+                    <div className="text-left">
+                      <div className="text-[15px] text-[var(--color-bone)] group-hover:text-[var(--color-rust)] transition-colors">
+                        全部转写{pendingTranscribe > 0 ? `（${pendingTranscribe} 个待处理）` : ''}
+                      </div>
+                      <div className="text-[11px] text-[var(--color-smoke)] mt-0.5">
+                        {downloaded === 0 ? '还没有下载到本地的视频' : '只处理本地已有视频 · 不会重新下载'}
+                      </div>
                     </div>
                   </button>
                   <button

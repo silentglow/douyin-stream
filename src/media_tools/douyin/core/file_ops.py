@@ -58,7 +58,9 @@ def _reorganize_files(nickname: str, uid: str) -> str | None:
                 moved_count += 1
     if old_path.exists():
         with contextlib.suppress(OSError):
-            shutil.rmtree(old_path)
+            # 只删除空目录。目录里若还有 .tmp（并发任务正在下载）就保留，
+            # 否则会删掉别人未完成的下载文件。
+            old_path.rmdir()
     if moved_count > 0:
         logger.info(info(f"  [移动] {nickname} -> {folder_name} ({moved_count} 文件)"))
     return folder_name

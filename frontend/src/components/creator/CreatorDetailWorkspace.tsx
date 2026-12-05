@@ -1,6 +1,6 @@
-import { ArrowLeft, RefreshCw, X, Download, Trash2, Eye, Star, ExternalLink, Inbox } from 'lucide-react';
+import { ArrowLeft, RefreshCw, X, Download, Trash2, Eye, Star, ExternalLink, Inbox, FileText, MoreHorizontal, Loader2, AlertTriangle } from 'lucide-react';
 import { AnimatePresence } from 'framer-motion';
-import { lazy, Suspense, useMemo } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
 import { Virtuoso } from 'react-virtuoso';
 import { AssetListItem } from '@/components/creator/CreatorAssetList';
@@ -27,6 +27,7 @@ export function CreatorDetailWorkspace() {
     setAssets,
     loading,
     syncing,
+    transcribing,
     viewingAsset,
     setViewingAsset,
     transcriptContent,
@@ -47,6 +48,8 @@ export function CreatorDetailWorkspace() {
     creator,
     handleViewTranscript,
     handleSync,
+    handleRetranscribeCreator,
+    handleRetranscribeAsset,
     handleToggleStar,
     handleToggleRead,
     handleDeleteAsset,
@@ -60,9 +63,27 @@ export function CreatorDetailWorkspace() {
     toggleAssetSelection,
     filteredAssets,
     completedCount,
+    pendingCount,
     starredCount,
     failedCount,
+    notDownloadedCount,
+    downloadedCount,
+    transcribeableCount,
   } = useCreatorDetail();
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDoc);
+    return () => document.removeEventListener('mousedown', onDoc);
+  }, [moreOpen]);
+
   const completedAssets = useMemo(() => assets.filter((asset) => asset.transcript_status === 'completed'), [assets]);
   const viewingIndex = viewingAsset
     ? completedAssets.findIndex((asset) => asset.asset_id === viewingAsset.asset_id)
@@ -77,8 +98,54 @@ export function CreatorDetailWorkspace() {
   }
 
   const homepageUrl = !isLocal && creator ? resolveCreatorHomepage(creator) : null;
+  const diskAssetCount = creator?.disk_asset_count;
   const totalAssets = assets.length;
-  const pct = totalAssets > 0 ? Math.min(100, Math.round((completedCount / totalAssets) * 100)) : 0;
+  // 进度按“已下载”计算：未下载的视频本来就不可能被转写，算进分母会永远显示 0%。
+  const pct = downloadedCount > 0 ? Math.min(100, Math.round((completedCount / downloadedCount) * 100)) : 0;
+  const downloadMissing = () => handleSync(notDownloadedCount > 0 ? 'missing' : 'incremental');
+
+  type DetailTabKey = 'all' | 'downloaded' | 'notDownloaded' | 'completed' | 'pending' | 'failed' | 'starred';
+  type DetailTab = { key: DetailTabKey; label: string; count: number; warn?: boolean; danger?: boolean };
+  const downloadTabs: DetailTab[] = [
+    { key: 'all', label: '全部', count: totalAssets },
+    { key: 'downloaded', label: '已下载', count: downloadedCount },
+    { key: 'notDownloaded', label: '未下载', count: notDownloadedCount, warn: true },
+  ];
+  const transcriptTabs: DetailTab[] = [
+    { key: 'completed', label: '已转写', count: completedCount },
+    { key: 'pending', label: '待转写', count: pendingCount },
+    { key: 'failed', label: '失败', count: failedCount, danger: true },
+  ];
+  const renderTab = (t: DetailTab) => (
+    <button
+      key={t.key}
+      type="button"
+      onClick={() => setTabFilter(t.key)}
+      data-active={tabFilter === t.key}
+      className={cn(
+        'ui-seg ui-press h-8 px-2.5 text-[12px] font-medium rounded-md inline-flex items-center gap-1',
+        tabFilter === t.key
+          ? 'bg-[var(--color-paper)] text-[var(--color-bone)] shadow-sm'
+          : 'text-[var(--color-smoke)] hover:text-[var(--color-ash)]',
+      )}
+    >
+      {t.label}
+      {t.count > 0 && (
+        <span
+          className={cn(
+            'tabular-nums text-[11px]',
+            t.danger
+              ? 'text-[var(--color-iron)]'
+              : t.warn
+                ? 'text-amber-600 dark:text-amber-400'
+                : 'text-[var(--color-smoke)]',
+          )}
+        >
+          {t.count}
+        </span>
+      )}
+    </button>
+  );
 
   return (
     <div className="h-full flex flex-col page-enter">
@@ -129,26 +196,63 @@ export function CreatorDetailWorkspace() {
               )}
             </div>
 
-            {/* Hero stat row */}
-            <div className="flex items-center gap-5 mt-2 flex-wrap">
+            {/* Hero stat row — 下载轨道 | 转写轨道 */}
+            <div className="flex items-center gap-x-5 gap-y-1.5 mt-2 flex-wrap">
               <div className="flex items-baseline gap-1.5">
                 <span className="numeral text-[22px] leading-none">{totalAssets}</span>
                 <span className="text-[11px] text-[var(--color-smoke)]">收录</span>
               </div>
+              <div className="flex items-baseline gap-1.5" title="已下载到本地（含已归档）">
+                <span className="numeral text-[22px] leading-none">{downloadedCount}</span>
+                <span className="text-[11px] text-[var(--color-smoke)]">已下载</span>
+              </div>
+              {notDownloadedCount > 0 && (
+                <div className="flex items-baseline gap-1.5" title="已登记但视频尚未下载；点「继续下载」补齐">
+                  <span className="numeral text-[22px] leading-none text-amber-600 dark:text-amber-400">
+                    {notDownloadedCount}
+                  </span>
+                  <span className="text-[11px] text-[var(--color-smoke)]">未下载</span>
+                </div>
+              )}
+              {typeof diskAssetCount === 'number' && diskAssetCount !== downloadedCount && (
+                <div
+                  className="flex items-baseline gap-1.5"
+                  title="磁盘上实际扫描到的文件数；与「已下载」不一致，说明有文件被移动或删除"
+                >
+                  <span
+                    className={cn(
+                      'numeral text-[22px] leading-none',
+                      diskAssetCount < downloadedCount && 'text-amber-600 dark:text-amber-400',
+                    )}
+                  >
+                    {diskAssetCount}
+                  </span>
+                  <span className="text-[11px] text-[var(--color-smoke)]">本地文件</span>
+                </div>
+              )}
+
+              <span className="self-center w-px h-5 bg-[var(--color-hairline-strong)]" aria-hidden />
+
               <div className="flex items-baseline gap-1.5">
                 <span className="numeral text-[22px] leading-none text-[var(--color-rust)]">{completedCount}</span>
-                <span className="text-[11px] text-[var(--color-smoke)]">文稿</span>
+                <span className="text-[11px] text-[var(--color-smoke)]">已转写</span>
               </div>
-              {starredCount > 0 && (
+              {pendingCount > 0 && (
                 <div className="flex items-baseline gap-1.5">
-                  <span className="numeral text-[22px] leading-none">{starredCount}</span>
-                  <span className="text-[11px] text-[var(--color-smoke)]">收藏</span>
+                  <span className="numeral text-[22px] leading-none text-[var(--color-rust)]">{pendingCount}</span>
+                  <span className="text-[11px] text-[var(--color-smoke)]">待转</span>
                 </div>
               )}
               {failedCount > 0 && (
                 <div className="flex items-baseline gap-1.5">
                   <span className="numeral text-[22px] leading-none text-[var(--color-iron)]">{failedCount}</span>
                   <span className="text-[11px] text-[var(--color-smoke)]">失败</span>
+                </div>
+              )}
+              {starredCount > 0 && (
+                <div className="flex items-baseline gap-1.5">
+                  <span className="numeral text-[22px] leading-none">{starredCount}</span>
+                  <span className="text-[11px] text-[var(--color-smoke)]">收藏</span>
                 </div>
               )}
               {!isLocal && creator?.last_fetch_time && (
@@ -174,66 +278,123 @@ export function CreatorDetailWorkspace() {
 
           {!isLocal && (
             <div className="flex items-center gap-1.5 shrink-0">
+              {/* 下载轨道：有缺失就补齐，没有就检查更新 */}
               <button
                 type="button"
-                onClick={() => handleSync('incremental')}
+                onClick={downloadMissing}
                 disabled={syncing}
-                className="ui-press h-9 px-3.5 rounded-lg text-[13px] font-medium inline-flex items-center gap-1.5 bg-[var(--color-rust)] text-white hover:brightness-110 shadow-sm shadow-[var(--color-rust)]/25 disabled:opacity-50"
-                title="增量同步"
+                className={cn(
+                  'ui-press h-9 px-3.5 rounded-lg text-[13px] font-medium inline-flex items-center gap-1.5 disabled:opacity-50',
+                  notDownloadedCount > 0
+                    ? 'bg-[var(--color-rust)] text-white hover:brightness-110 shadow-sm shadow-[var(--color-rust)]/25'
+                    : 'border border-[var(--color-hairline-strong)] text-[var(--color-bone)] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]',
+                )}
+                title={
+                  notDownloadedCount > 0
+                    ? `补齐 ${notDownloadedCount} 个未下载视频（跳过已下载，不会重下）`
+                    : '检查更新（增量，只拉新视频）'
+                }
               >
-                <RefreshCw className={cn('w-3.5 h-3.5', syncing && 'ui-sync-spin-loop')} strokeWidth={2} />
-                同步
+                {notDownloadedCount > 0 ? (
+                  <Download className={cn('w-3.5 h-3.5', syncing && 'ui-sync-spin-loop')} strokeWidth={2} />
+                ) : (
+                  <RefreshCw className={cn('w-3.5 h-3.5', syncing && 'ui-sync-spin-loop')} strokeWidth={2} />
+                )}
+                {notDownloadedCount > 0 ? `继续下载 ${notDownloadedCount}` : '检查更新'}
               </button>
+
+              {/* 转写轨道：只处理本地已有视频 */}
               <button
                 type="button"
-                onClick={() => handleSync('full')}
-                disabled={syncing}
-                className="ui-press h-9 px-2.5 rounded-lg text-[12px] font-medium text-[var(--color-smoke)] hover:text-[var(--color-iron)] hover:bg-[rgba(239,68,68,0.08)] disabled:opacity-40"
-                title="全量重拉（危险）"
+                onClick={handleRetranscribeCreator}
+                disabled={transcribing || transcribeableCount === 0}
+                className="ui-press h-9 px-3 rounded-lg text-[13px] font-medium inline-flex items-center gap-1.5 border border-[var(--color-hairline-strong)] text-[var(--color-bone)] hover:bg-black/[0.04] dark:hover:bg-white/[0.06] disabled:opacity-40"
+                title="把所有已下载但未完成的视频转写成文稿（不会重新下载）"
               >
-                全量
+                {transcribing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FileText className="w-3.5 h-3.5" strokeWidth={2} />
+                )}
+                {transcribeableCount > 0 ? `全部转写 ${transcribeableCount}` : '已全部转写'}
               </button>
+
+              {/* 低频 / 危险操作收进更多 */}
+              <div className="relative" ref={moreRef}>
+                <button
+                  type="button"
+                  onClick={() => setMoreOpen((v) => !v)}
+                  className="ui-press h-9 w-9 rounded-lg inline-flex items-center justify-center text-[var(--color-smoke)] hover:text-[var(--color-bone)] hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                  title="更多操作"
+                >
+                  <MoreHorizontal className="w-4 h-4" />
+                </button>
+                {moreOpen && (
+                  <div className="absolute right-0 top-full mt-1.5 w-52 rounded-xl border border-[var(--color-hairline)] bg-[var(--color-paper)] shadow-lg py-1 z-30">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        handleSync('incremental');
+                      }}
+                      className="w-full px-3.5 py-2.5 text-left text-[13px] text-[var(--color-bone)] hover:bg-black/[0.03] dark:hover:bg-white/[0.04]"
+                    >
+                      检查更新（增量）
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        handleSync('full');
+                      }}
+                      className="w-full px-3.5 py-2.5 text-left text-[13px] text-[var(--color-iron)] hover:bg-[rgba(239,68,68,0.08)]"
+                    >
+                      全量重拉…
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
       </header>
 
+      {/* DB 记录与本地文件的差额说明：让「数量对不上」变成一句人话 */}
+      {!isLocal && typeof diskAssetCount === 'number' && diskAssetCount !== downloadedCount && (
+        <div className="px-6 md:px-8 py-2 border-b border-[var(--color-hairline)] flex-shrink-0 flex items-start gap-2 bg-amber-500/[0.06] text-[12px] leading-5 text-amber-700 dark:text-amber-400">
+          <AlertTriangle className="w-3.5 h-3.5 mt-0.5 shrink-0" strokeWidth={2} />
+          <div className="min-w-0">
+            {diskAssetCount < downloadedCount ? (
+              <>
+                数据库记录 <span className="font-semibold tabular-nums">{downloadedCount}</span> 个已下载，本地文件夹只找到{' '}
+                <span className="font-semibold tabular-nums">{diskAssetCount}</span> 个。差额通常是已经移出或删除的文件，系统不会自动补下；
+                <button
+                  type="button"
+                  onClick={() => handleSync('full')}
+                  className="underline underline-offset-2 hover:text-[var(--color-rust)]"
+                >
+                  如需重下请全量重拉
+                </button>
+                。
+              </>
+            ) : (
+              <>
+                本地有 <span className="font-semibold tabular-nums">{diskAssetCount}</span> 个视频，数据库只登记了{' '}
+                <span className="font-semibold tabular-nums">{downloadedCount}</span> 个。点「全部转写」会把多出的本地文件一并纳入。
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Tabs + bulk — single quiet bar */}
       <section className="px-6 md:px-8 py-2 border-b border-[var(--color-hairline)] flex-shrink-0 flex items-center justify-between gap-4 flex-wrap">
-        <div className="flex items-center p-0.5 rounded-lg bg-black/[0.03] dark:bg-white/[0.04] gap-0.5">
-          {(
-            [
-              { key: 'all', label: '全部', count: assets.length },
-              { key: 'completed', label: '已转写', count: completedCount },
-              { key: 'starred', label: '收藏', count: starredCount },
-              { key: 'failed', label: '失败', count: failedCount, danger: true },
-            ] as const
-          ).map((t) => (
-            <button
-              key={t.key}
-              type="button"
-              onClick={() => setTabFilter(t.key)}
-              data-active={tabFilter === t.key}
-              className={cn(
-                'ui-seg ui-press h-8 px-2.5 text-[12px] font-medium rounded-md inline-flex items-center gap-1',
-                tabFilter === t.key
-                  ? 'bg-[var(--color-paper)] text-[var(--color-bone)] shadow-sm'
-                  : 'text-[var(--color-smoke)] hover:text-[var(--color-ash)]',
-              )}
-            >
-              {t.label}
-              {t.count > 0 && (
-                <span
-                  className={cn(
-                    'tabular-nums text-[11px]',
-                    'danger' in t && t.danger ? 'text-[var(--color-iron)]' : 'text-[var(--color-smoke)]',
-                  )}
-                >
-                  {t.count}
-                </span>
-              )}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center p-0.5 rounded-lg bg-black/[0.03] dark:bg-white/[0.04] gap-0.5">
+          {downloadTabs.map(renderTab)}
+          <span className="self-center w-px h-4 bg-[var(--color-hairline-strong)] mx-0.5" aria-hidden />
+          {transcriptTabs.map(renderTab)}
+          <span className="self-center w-px h-4 bg-[var(--color-hairline-strong)] mx-0.5" aria-hidden />
+          {renderTab({ key: 'starred', label: '收藏', count: starredCount })}
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -379,6 +540,7 @@ export function CreatorDetailWorkspace() {
             onViewFile={handleViewFile}
             onBrowseFolder={handleBrowseFolder}
             onDeleteAsset={handleDeleteAsset}
+            onRetranscribe={handleRetranscribeAsset}
           />
         </Suspense>
       )}

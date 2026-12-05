@@ -2,10 +2,10 @@ import { apiClient } from '@/lib/api';
 
 export const getSettings = async (signal?: AbortSignal): Promise<{
   qwen_configured: boolean;
-  douyin_accounts: Array<{id: string; status: string; last_used: string | null; remark: string; create_time: string}>;
-  qwen_accounts: Array<{id: string; status: string; last_used: string | null; remark: string; create_time: string}>;
-  bilibili_accounts: Array<{id: string; status: string; last_used: string | null; remark: string; create_time: string}>;
-  youtube_accounts: Array<{id: string; status: string; last_used: string | null; remark: string; create_time: string}>;
+  douyin_accounts: Array<{id: string; status: string; last_used: string | null; remark: string; create_time: string; nickname: string}>;
+  qwen_accounts: Array<{id: string; status: string; last_used: string | null; remark: string; create_time: string; nickname: string}>;
+  bilibili_accounts: Array<{id: string; status: string; last_used: string | null; remark: string; create_time: string; nickname: string}>;
+  youtube_accounts: Array<{id: string; status: string; last_used: string | null; remark: string; create_time: string; nickname: string}>;
   global_settings: {
     concurrency: number;
     auto_delete: boolean;
@@ -57,14 +57,16 @@ export const updateQwenAccountRemark = async (accountId: string, remark: string,
   return response.data;
 };
 
-export type DouyinCookieCheckResult = {
+export type CookieCheckResult = {
   valid: boolean;
   status: 'valid' | 'expired' | 'blocked' | 'missing' | 'error';
   message: string;
   http_status: number | null;
-  missing_keys: string[];
+  missing_keys?: string[];
   nickname: string;
 };
+
+export type DouyinCookieCheckResult = CookieCheckResult;
 
 export const checkDouyinCookie = async (
   payload: { cookie?: string; account?: string } = {},
@@ -72,6 +74,18 @@ export const checkDouyinCookie = async (
 ): Promise<{ status: string; source: string; result: DouyinCookieCheckResult }> => {
   const response = await apiClient.post(
     '/douyin/cookie/check',
+    { cookie_string: payload.cookie ?? null, account_id: payload.account ?? null },
+    { signal }
+  );
+  return response.data;
+};
+
+export const checkBilibiliCookie = async (
+  payload: { cookie?: string; account?: string } = {},
+  signal?: AbortSignal
+): Promise<{ status: string; source: string; result: CookieCheckResult }> => {
+  const response = await apiClient.post(
+    '/settings/bilibili/cookie/check',
     { cookie_string: payload.cookie ?? null, account_id: payload.account ?? null },
     { signal }
   );

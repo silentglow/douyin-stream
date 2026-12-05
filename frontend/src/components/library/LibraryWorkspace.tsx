@@ -53,6 +53,7 @@ export function LibraryWorkspace() {
     someFilteredSelected,
     filteredCreators,
     handleSync,
+    handleTranscribeCreator,
     handleDeleteCreator,
     executeRemove,
     openBulkRemove,
@@ -354,7 +355,7 @@ export function LibraryWorkspace() {
                 selected={selectedUids.has(creator.uid)}
                 onToggleSelect={() => toggleSelectUid(creator.uid)}
                 onOpen={() => navigate(`/library/${encodeURIComponent(creator.uid)}`)}
-                onSync={(e) => handleSync(creator.uid, e)}
+                onSync={(e) => handleSync(creator.uid, e, (creator.not_downloaded_count || 0) > 0 ? 'missing' : 'incremental')}
                 onToggleAutoSync={() => handleToggleAutoSync(creator.uid)}
                 onMore={(e) => {
                   e.stopPropagation();
@@ -393,7 +394,9 @@ export function LibraryWorkspace() {
         creator={actionMenuCreator}
         creatorMeta={allCreators.find((c) => c.uid === actionMenuCreator?.uid) || null}
         onClose={() => setActionMenuCreator(null)}
-        onSync={() => { handleSync(actionMenuCreator!.uid, { stopPropagation: () => { } }); setActionMenuCreator(null); }}
+        onSync={() => { handleSync(actionMenuCreator!.uid, { stopPropagation: () => { } }, 'incremental'); setActionMenuCreator(null); }}
+        onDownloadMissing={() => { handleSync(actionMenuCreator!.uid, { stopPropagation: () => { } }, 'missing'); setActionMenuCreator(null); }}
+        onTranscribe={() => { void handleTranscribeCreator(actionMenuCreator!.uid); setActionMenuCreator(null); }}
         onFullSync={() => { handleSync(actionMenuCreator!.uid, { stopPropagation: () => { } }, 'full'); setActionMenuCreator(null); }}
         isAutoSync={!!allCreators.find((c) => c.uid === actionMenuCreator?.uid)?.auto_sync}
         onToggleAutoSync={() => handleToggleAutoSync(actionMenuCreator!.uid)}

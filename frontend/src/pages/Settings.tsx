@@ -82,6 +82,12 @@ export default function Settings() {
     isCheckingDouyinInput,
     handleCheckDouyinCookie,
     handleCheckDouyinInput,
+    bilibiliCookieChecks,
+    checkingBilibiliId,
+    bilibiliInputCheck,
+    isCheckingBilibiliInput,
+    handleCheckBilibiliCookie,
+    handleCheckBilibiliInput,
     handleAddBilibili,
     handleDeleteBilibili,
     handleAddYoutube,
@@ -121,43 +127,30 @@ export default function Settings() {
       <div className="px-10 py-8 w-full max-w-4xl">
         {/* Account Settings Section */}
         <AccountSettingsSection
-          settings={settings}
-          douyinReady={douyinReady}
-          douyinCookie={douyinCookie}
-          setDouyinCookie={setDouyinCookie}
-          douyinRemark={douyinRemark}
-          setDouyinRemark={setDouyinRemark}
-          isAddingDouyin={isAddingDouyin}
-          douyinCookieError={douyinCookieError}
+          settings={settings} douyinReady={douyinReady}
+          douyinCookie={douyinCookie} setDouyinCookie={setDouyinCookie}
+          douyinRemark={douyinRemark} setDouyinRemark={setDouyinRemark}
+          isAddingDouyin={isAddingDouyin} douyinCookieError={douyinCookieError}
           setDouyinCookieError={setDouyinCookieError}
-          editingRemarkDouyin={editingRemarkDouyin}
-          setEditingRemarkDouyin={setEditingRemarkDouyin}
+          editingRemarkDouyin={editingRemarkDouyin} setEditingRemarkDouyin={setEditingRemarkDouyin}
           handleAddDouyin={handleAddDouyin}
-          douyinCookieChecks={douyinCookieChecks}
-          checkingDouyinId={checkingDouyinId}
-          douyinInputCheck={douyinInputCheck}
-          isCheckingDouyinInput={isCheckingDouyinInput}
-          handleCheckDouyinCookie={handleCheckDouyinCookie}
-          handleCheckDouyinInput={handleCheckDouyinInput}
+          douyinCookieChecks={douyinCookieChecks} checkingDouyinId={checkingDouyinId}
+          douyinInputCheck={douyinInputCheck} isCheckingDouyinInput={isCheckingDouyinInput}
+          handleCheckDouyinCookie={handleCheckDouyinCookie} handleCheckDouyinInput={handleCheckDouyinInput}
           setConfirmDelete={setConfirmDelete}
-          editingRemarkBilibili={editingRemarkBilibili}
-          setEditingRemarkBilibili={setEditingRemarkBilibili}
+          editingRemarkBilibili={editingRemarkBilibili} setEditingRemarkBilibili={setEditingRemarkBilibili}
           bilibiliReady={bilibiliReady}
-          bilibiliCookie={bilibiliCookie}
-          setBilibiliCookie={setBilibiliCookie}
-          bilibiliRemark={bilibiliRemark}
-          setBilibiliRemark={setBilibiliRemark}
-          isAddingBilibili={isAddingBilibili}
-          bilibiliCookieError={bilibiliCookieError}
-          setBilibiliCookieError={setBilibiliCookieError}
-          handleAddBilibili={handleAddBilibili}
-          editingRemarkYoutube={editingRemarkYoutube}
-          setEditingRemarkYoutube={setEditingRemarkYoutube}
+          bilibiliCookie={bilibiliCookie} setBilibiliCookie={setBilibiliCookie}
+          bilibiliRemark={bilibiliRemark} setBilibiliRemark={setBilibiliRemark}
+          isAddingBilibili={isAddingBilibili} bilibiliCookieError={bilibiliCookieError}
+          setBilibiliCookieError={setBilibiliCookieError} handleAddBilibili={handleAddBilibili}
+          bilibiliCookieChecks={bilibiliCookieChecks} checkingBilibiliId={checkingBilibiliId}
+          bilibiliInputCheck={bilibiliInputCheck} isCheckingBilibiliInput={isCheckingBilibiliInput}
+          handleCheckBilibiliCookie={handleCheckBilibiliCookie} handleCheckBilibiliInput={handleCheckBilibiliInput}
+          editingRemarkYoutube={editingRemarkYoutube} setEditingRemarkYoutube={setEditingRemarkYoutube}
           youtubeReady={(settings?.status_summary?.youtube_accounts_count ?? 0) > 0}
-          youtubeCookie={youtubeCookie}
-          setYoutubeCookie={setYoutubeCookie}
-          youtubeRemark={youtubeRemark}
-          setYoutubeRemark={setYoutubeRemark}
+          youtubeCookie={youtubeCookie} setYoutubeCookie={setYoutubeCookie}
+          youtubeRemark={youtubeRemark} setYoutubeRemark={setYoutubeRemark}
           isAddingYoutube={isAddingYoutube}
           youtubeCookieError={youtubeCookieError} setYoutubeCookieError={setYoutubeCookieError}
           handleAddYoutube={handleAddYoutube} qwenReady={qwenReady}

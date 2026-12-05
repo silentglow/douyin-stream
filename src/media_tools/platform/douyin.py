@@ -114,18 +114,37 @@ def _get_f2_kwargs() -> dict:
     return _build_f2_kwargs()
 
 
-def _prepare_f2_temp_dir(downloads_path: Path) -> Path:
-    """清理并重建 F2 临时目录，避免残留文件和缺失父目录。"""
-    f2_temp_path = downloads_path / "douyin"
-    if f2_temp_path.exists():
-        if f2_temp_path.is_dir():
-            shutil.rmtree(f2_temp_path)
-        else:
-            f2_temp_path.unlink()
-        logger.info("已清理 F2 临时目录")
-        logger.info(info("[清理] F2 临时目录"))
-    f2_temp_path.mkdir(parents=True, exist_ok=True)
-    return f2_temp_path
+def _ensure_f2_download_root(downloads_path: Path) -> Path:
+    """确保 F2 下载根目录存在。
+
+    F2 会把视频直接写入 ``<downloads>/douyin/<mode>/<昵称>/``，并没有独立的
+    临时目录。这里只负责建目录，绝不能删除已有内容：多个博主同时同步时，
+    清空整个 ``douyin`` 目录会连带删掉其他任务正在下载的 ``.tmp`` 文件，
+    导致后续 ``.tmp -> .mp4`` 重命名报 FileNotFoundError。
+    """
+    f2_root = downloads_path / "douyin"
+    f2_root.mkdir(parents=True, exist_ok=True)
+    return f2_root
+
+
+async def _reset_f2_download_tasks(handler: object) -> None:
+    """清理 F2 下载器中残留的下载任务，避免一次失败污染后续视频。
+
+    F2 的 ``execute_tasks`` 只在 ``asyncio.gather`` 正常返回后才清空
+    ``download_tasks``；任一文件下载抛错时，失败任务会留在列表里，下一次
+    gather 会立刻把同一个旧异常重新抛出，表现为“一个视频失败后，同批剩余
+    视频全部失败，且错误路径都指向第一个失败的视频”。
+    """
+    downloader = getattr(handler, "downloader", None)
+    tasks = getattr(downloader, "download_tasks", None)
+    if not tasks:
+        return
+    pending = [task for task in list(tasks) if not task.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    tasks.clear()
 
 
 def _create_video_metadata_table():
@@ -582,6 +601,48 @@ def _sync_media_assets(uid: str, nickname: str, folder_name: str):
         logger.error(f"同步 media_assets 失败: {e}")
 
 
+def _load_db_downloaded_aweme_ids(uid: str) -> set[str]:
+    """从数据库读取“确实下载过”的视频 ID。
+
+    不能把 uid 下的所有元数据都当成已下载：拉取列表时就会写入全部视频，
+    只有真正落盘后才应跳过。若把全部元数据都跳过，从未下载成功的视频在
+    增量同步里永远不会被补下，用户只能全量重拉。
+
+    - ``media_assets.video_status`` 是下载状态的真相源，元数据刷新不会覆盖它；
+    - 兼容旧数据：``video_metadata.local_filename`` 非空也说明曾经落盘。
+    """
+    from media_tools.store.db import get_db_connection
+
+    ids: set[str] = set()
+    try:
+        with get_db_connection() as conn:
+            try:
+                cursor = conn.execute(
+                    "SELECT asset_id FROM media_assets "
+                    "WHERE creator_uid = ? AND video_status IN ('downloaded', 'archived')",
+                    (uid,),
+                )
+                ids.update(str(row[0]) for row in cursor.fetchall() if row[0])
+            except sqlite3.Error:
+                # 旧库可能还没有 media_assets，继续用 video_metadata 兜底
+                pass
+
+            try:
+                cursor = conn.execute(
+                    "SELECT aweme_id FROM video_metadata "
+                    "WHERE uid = ? AND aweme_id != '' "
+                    "AND local_filename IS NOT NULL AND local_filename != ''",
+                    (uid,),
+                )
+                ids.update(str(row[0]) for row in cursor.fetchall() if row[0])
+            except sqlite3.Error:
+                pass
+    except (sqlite3.Error, OSError) as e:
+        logger.warning(f"查询数据库失败: {e}")
+        return set()
+    return ids
+
+
 async def _download_with_stats(
     url: str,
     max_counts: int | None = None,
@@ -629,8 +690,8 @@ async def _download_with_stats(
     config = get_config()
     downloads_path = config.get_download_path()
 
-    # 清理临时目录
-    _prepare_f2_temp_dir(downloads_path)
+    # 确保下载根目录存在（不清理已有文件，避免误删并发任务的下载）
+    _ensure_f2_download_root(downloads_path)
 
     logger.info(info("[下载] 开始下载..."))
     logger.info(info(f"[路径] {downloads_path}"))
@@ -696,21 +757,12 @@ async def _download_with_stats(
 
         # 同时从数据库获取已下载的视频 ID（防止文件被删除后重复下载）
         if existing_source != "file":
-            try:
-                from media_tools.store.db import get_db_connection
-
-                with get_db_connection() as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("SELECT aweme_id FROM video_metadata WHERE uid = ? AND aweme_id != ''", (uid,))
-                    db_videos = {row[0] for row in cursor.fetchall() if row[0]}
-
-                    if db_videos:
-                        new_from_db = db_videos - existing_videos
-                        if new_from_db:
-                            logger.info(info(f"[数据库] 发现 {len(new_from_db)} 条历史记录（文件可能已删除）"))
-                        existing_videos.update(db_videos)
-            except (sqlite3.Error, OSError) as e:
-                logger.warning(f"查询数据库失败: {e}")
+            db_videos = _load_db_downloaded_aweme_ids(uid)
+            if db_videos:
+                new_from_db = db_videos - existing_videos
+                if new_from_db:
+                    logger.info(info(f"[数据库] 发现 {len(new_from_db)} 条已下载历史记录（文件可能已删除）"))
+                existing_videos.update(db_videos)
     else:
         logger.info(info("[模式] 全量重拉：不跳过已存在视频"))
 
@@ -778,10 +830,24 @@ async def _download_with_stats(
                         if task_id:
                             update_current_video(task_id, video_title)
 
-                        try:
-                            # 单视频下载
-                            await handler.downloader.create_download_tasks(kwargs, [video], user_path)
+                        error_msg: str | None = None
+                        succeeded_on_retry = False
+                        for attempt in range(2):
+                            try:
+                                # 单视频下载
+                                await handler.downloader.create_download_tasks(kwargs, [video], user_path)
+                                error_msg = None
+                                succeeded_on_retry = attempt > 0
+                                break
+                            except (RuntimeError, OSError, ValueError) as e:
+                                error_msg = str(e)
+                                # F2 失败后不会清理 download_tasks，残留任务会让后续
+                                # gather 直接重抛旧异常；这里立即清理，避免连锁失败。
+                                await _reset_f2_download_tasks(handler)
+                                if attempt == 0:
+                                    logger.warning(f"下载失败，重试一次 {_short_title(video_title)}: {e}")
 
+                        if error_msg is None:
                             if aweme_id:
                                 new_aweme_ids.append(aweme_id)
                             total_downloaded += 1
@@ -791,18 +857,22 @@ async def _download_with_stats(
                             if task_id:
                                 increment_downloaded(task_id, video_title)
 
-                            retried = "（重试成功）" if aweme_id and aweme_id in failed_aweme_ids else ""
+                            retried = "（重试成功）" if succeeded_on_retry else ""
                             failed_aweme_ids.discard(aweme_id)
-                            logger.info(info(f"✓ ({video_idx}/{new_videos_total}) {_short_title(video_title)}{retried}"))
-                        except (RuntimeError, OSError, ValueError) as e:
+                            logger.info(
+                                info(f"✓ ({video_idx}/{new_videos_total}) {_short_title(video_title)}{retried}")
+                            )
+                        else:
                             total_failed += 1
                             page_failed += 1
                             if aweme_id:
                                 failed_aweme_ids.add(aweme_id)
-                            logger.error(f"下载视频失败 {video_title}: {e}")
-                            logger.info(error(f"✗ ({video_idx}/{new_videos_total}) {_short_title(video_title)} — {e}"))
+                            logger.error(f"下载视频失败 {video_title}: {error_msg}")
+                            logger.info(
+                                error(f"✗ ({video_idx}/{new_videos_total}) {_short_title(video_title)} — {error_msg}")
+                            )
                             if task_id:
-                                add_download_error(task_id, video_title, str(e))
+                                add_download_error(task_id, video_title, error_msg)
 
                     page_skipped = len(video_list) - len(new_videos) if skip_existing else 0
                     page_seconds = time.monotonic() - page_started
@@ -840,8 +910,7 @@ async def _download_with_stats(
     logger.info(
         success(
             f"[统计] 新增 {total_downloaded} / 跳过 {total_skipped} / 失败 {total_failed}"
-            f" ｜ 总用时 {total_seconds:.0f}s"
-            + (f" ｜ 平均 {avg_seconds:.1f}s/个" if total_downloaded else "")
+            f" ｜ 总用时 {total_seconds:.0f}s" + (f" ｜ 平均 {avg_seconds:.1f}s/个" if total_downloaded else "")
         )
     )
 
@@ -862,14 +931,9 @@ async def _download_with_stats(
 
     # 整理文件
     logger.info(info("[整理] 重新组织文件..."))
-    post_path = downloads_path / "douyin" / "post"
-    folder_name = None
-
-    # 处理 douyin/post 下的文件
-    if post_path.exists():
-        for folder in post_path.iterdir():
-            if folder.is_dir():
-                folder_name = _reorganize_files(folder.name, uid)
+    # 只整理当前博主的目录：遍历 douyin/post 下所有目录会把其他并发同步任务
+    # 正在下载的 .tmp 一起移走/删除，导致它们的下载失败。
+    folder_name = _reorganize_files(nickname or uid, uid)
 
     # 处理直接在下载目录或子目录下的文件（兼容不同 F2 版本的下载路径）
     folder_name = _rename_videos_in_downloads(nickname, uid, downloads_path) or folder_name
@@ -1047,7 +1111,7 @@ async def download_aweme_by_url(url: str):
     kwargs = _get_f2_kwargs()
     kwargs["url"] = url
 
-    _prepare_f2_temp_dir(downloads_path)
+    _ensure_f2_download_root(downloads_path)
 
     _create_video_metadata_table()
 
@@ -1088,13 +1152,8 @@ async def download_aweme_by_url(url: str):
 
     await handler.downloader.create_download_tasks(kwargs, aweme_dict, user_path)
 
-    folder_name = None
-
-    post_path = downloads_path / "douyin" / "post"
-    if post_path.exists():
-        for folder in post_path.iterdir():
-            if folder.is_dir():
-                folder_name = _reorganize_files(folder.name, uid) or folder_name
+    # 只整理当前博主的目录，避免动到其他并发同步任务的下载文件。
+    folder_name = _reorganize_files(nickname or uid, uid)
 
     folder_name = _rename_videos_in_downloads(nickname, uid, downloads_path) or folder_name or user_path.name
 

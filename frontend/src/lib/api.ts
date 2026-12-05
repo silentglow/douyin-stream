@@ -101,6 +101,7 @@ export {
   rerunTask,
   retryFailedSubtasks,
   retryFailedAssets,
+  retranscribeAsset,
   setAutoRetry,
   clearTaskHistory,
   deleteTask,
@@ -113,8 +114,8 @@ export {
   recoverAwemeAndTranscribe,
   getFailureSummary,
 } from '@/services/tasks';
-export type { FailureSummary, FailureBucket } from '@/services/tasks';
-export type { DouyinCookieCheckResult } from '@/services/settings';
+export type { FailureSummary, FailureBucket, CreatorSyncMode } from '@/services/tasks';
+export type { CookieCheckResult, DouyinCookieCheckResult } from '@/services/settings';
 
 export {
   getSettings,
@@ -128,6 +129,7 @@ export {
   deleteDouyinAccount,
   updateDouyinAccountRemark,
   checkDouyinCookie,
+  checkBilibiliCookie,
   addBilibiliAccount,
   deleteBilibiliAccount,
   updateBilibiliAccountRemark,
@@ -152,6 +154,7 @@ export {
   selectFolder,
   scanDirectory,
   triggerLocalTranscribe,
+  triggerCreatorTranscribe,
 } from '@/services/discovery';
 
 export {

@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Path
 
 from media_tools.api.schemas import (
+    AssetRetranscribeRequest,
     BatchPipelineRequest,
     CreatorDownloadRequest,
     CreatorTranscribeCleanupRetryRequest,
@@ -614,6 +615,59 @@ async def trigger_creator_transcribe(req: CreatorTranscribeRequest):
         file_count = 0
 
     result["file_count"] = file_count
+    return result
+
+
+@router.post("/transcribe/asset")
+async def trigger_asset_retranscribe(req: AssetRetranscribeRequest):
+    """重新转写单个素材：只重新跑转写，不重新下载视频。
+
+    与 ``/transcribe/retry-failed-assets`` 的区别：后者只处理 failed，且按
+    创作者/平台批量；这里面向详情页里任意一条“已下载但未完成”的素材。
+    """
+    asset = AssetRepository.find_by_id(req.asset_id)
+    if not asset:
+        raise HTTPException(status_code=404, detail="素材不存在")
+
+    from media_tools.assets.file_ops import _resolve_asset_video_file
+    from media_tools.assets.service import MediaAssetService
+
+    resolved = _resolve_asset_video_file(
+        creator_uid=asset.get("creator_uid"),
+        source_url=asset.get("source_url"),
+        video_path=asset.get("video_path"),
+        download_dir=get_download_path(),
+    )
+    if not resolved or not resolved.exists() or not resolved.is_file():
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "视频文件不在本地，无法重新转写。请先同步下载该视频。",
+                "asset_id": req.asset_id,
+                "video_status": asset.get("video_status"),
+            },
+        )
+
+    task_id = str(uuid.uuid4())
+    try:
+        MediaAssetService.mark_transcribe_running(req.asset_id, task_id=task_id)
+    except Exception:  # noqa: BLE001  记录失败不阻塞主流程
+        logger.warning(f"mark_transcribe_running({req.asset_id}) failed", exc_info=True)
+
+    delete_after = bool(
+        req.delete_after if req.delete_after is not None else get_runtime_setting_bool("auto_delete", True)
+    )
+    result = await dispatch_new_task(
+        task_id,
+        "local_transcribe",
+        {
+            "file_paths": [str(resolved)],
+            "delete_after": delete_after,
+            "directory_root": None,
+            "asset_ids": [req.asset_id],
+        },
+    )
+    result["file_count"] = 1
     return result
 
 

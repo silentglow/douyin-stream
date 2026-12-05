@@ -108,13 +108,18 @@ export function CreatorRow({
   const assets = creator.asset_count || 0;
   const transcripts = creator.transcript_completed_count || 0;
   const pending = creator.transcript_pending_count || 0;
+  const failed = creator.transcript_failed_count || 0;
+  const downloaded = creator.downloaded_videos_count || 0;
+  const notDownloaded = creator.not_downloaded_count || 0;
   const diskTx = creator.disk_transcript_completed_count;
+  const diskAssets = creator.disk_asset_count;
   const hint = archiveHint(creator);
   const auto = !!creator.auto_sync;
   const unfollowed = creator.sync_status === 'unfollowed';
   const homepage = resolveCreatorHomepage(creator);
   const localLow = typeof diskTx === 'number' && transcripts > 0 && diskTx < transcripts;
-  const pct = assets > 0 ? Math.min(100, Math.round((transcripts / assets) * 100)) : 0;
+  // 转写进度以“已下载”为分母：只有真正落到磁盘的视频才可能被转写。
+  const pct = downloaded > 0 ? Math.min(100, Math.round((transcripts / downloaded) * 100)) : 0;
 
   return (
     <div
@@ -176,10 +181,31 @@ export function CreatorRow({
             </button>
           )}
         </div>
-        <div className="flex items-center gap-2.5 mt-0.5 text-[11.5px]">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 mt-0.5 text-[11.5px]">
+          {/* 下载轨道 */}
           <Stat value={assets} unit="收录" />
-          <Stat value={transcripts} unit="文稿" />
+          {downloaded > 0 && downloaded !== assets && <Stat value={downloaded} unit="已下载" />}
+          {notDownloaded > 0 && (
+            <span
+              className="text-amber-600 dark:text-amber-400"
+              title="已登记但视频尚未下载；点「继续下载」可补齐，不会重下已完成的内容"
+            >
+              <Stat value={notDownloaded} unit="未下载" />
+            </span>
+          )}
+          {typeof diskAssets === 'number' && diskAssets !== downloaded && (
+            <span
+              className={cn(diskAssets < downloaded && 'text-amber-600 dark:text-amber-400')}
+              title="磁盘上实际扫描到的文件数；与「已下载」不一致说明有文件被移动或删除"
+            >
+              <Stat value={diskAssets} unit="本地文件" />
+            </span>
+          )}
+          <span className="text-[var(--color-smoke)]/30">|</span>
+          {/* 转写轨道 */}
+          <Stat value={transcripts} unit="已转写" />
           {pending > 0 && <Stat value={pending} unit="待转" accent />}
+          {failed > 0 && <Stat value={failed} unit="失败" />}
           <span className="text-[var(--color-smoke)]/70">·</span>
           <span
             className={cn('text-[11px]', localLow ? 'text-amber-600 dark:text-amber-400' : 'text-[var(--color-smoke)]')}
@@ -192,7 +218,7 @@ export function CreatorRow({
 
       {/* Transcription progress — only meaningful when收录 exists */}
       <div className="hidden md:flex flex-col items-end gap-1 w-28 shrink-0">
-        {assets > 0 ? (
+        {downloaded > 0 ? (
           <>
             <div className="flex items-baseline gap-1">
               <span className="tabular-nums text-[12px] font-semibold text-[var(--color-bone)]">{pct}%</span>
@@ -205,6 +231,8 @@ export function CreatorRow({
               />
             </div>
           </>
+        ) : assets > 0 ? (
+          <span className="text-[11px] text-amber-600 dark:text-amber-400">未下载</span>
         ) : (
           <span className="text-[11px] text-[var(--color-smoke)]/50">未同步</span>
         )}
@@ -224,7 +252,7 @@ export function CreatorRow({
           onClick={onSync}
           disabled={isSyncing || isDeleting || unfollowed}
           className="ui-press h-8 w-8 rounded-lg inline-flex items-center justify-center text-[var(--color-ash)] hover:text-[var(--color-rust)] hover:bg-black/[0.04] dark:hover:bg-white/[0.06] disabled:opacity-40"
-          title="增量同步"
+          title={notDownloaded > 0 ? `继续下载 ${notDownloaded} 个未下载视频（跳过已下载）` : '检查更新（增量）'}
         >
           <RefreshCw
             className={cn('w-3.5 h-3.5', isSyncing && 'ui-sync-spin-loop', isSyncing && 'text-[var(--color-rust)]')}

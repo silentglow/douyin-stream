@@ -1,6 +1,6 @@
 import { KeyRound, Loader2, ShieldCheck, Trash2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import type { DouyinCookieCheckResult } from '@/services/settings';
+import type { CookieCheckResult } from '@/services/settings';
 
 interface Account {
   id: string;
@@ -8,6 +8,7 @@ interface Account {
   remark: string;
   last_used: string | null;
   create_time: string | null;
+  nickname?: string;
 }
 
 interface AccountExpandableProps {
@@ -37,11 +38,11 @@ interface AccountExpandableProps {
   handleClaimQuota: () => Promise<void>;
   isClaimingQuota: boolean;
   isDeleting: string | null;
-  douyinCheck?: {
-    byId: Record<string, DouyinCookieCheckResult>;
+  cookieCheck?: {
+    byId: Record<string, CookieCheckResult>;
     checkingId: string | null;
     onCheckAccount: (id: string) => void;
-    inputResult: DouyinCookieCheckResult | null;
+    inputResult: CookieCheckResult | null;
     isCheckingInput: boolean;
     onCheckInput: () => void;
   };
@@ -74,7 +75,7 @@ export function AccountExpandable({
   handleClaimQuota,
   isClaimingQuota,
   isDeleting,
-  douyinCheck,
+  cookieCheck,
 }: AccountExpandableProps) {
   const handleStartEditRemark = (id: string, currentRemark: string) => {
     setEditingRemark({ id });
@@ -112,14 +113,14 @@ export function AccountExpandable({
           onChange={(e) => setRemark(e.target.value)}
           className="w-24 bg-sunken rounded-lg px-3 py-2 text-sm text-fg-primary outline-none border border-transparent focus:border-accent-dim transition-colors"
         />
-        {accountType === 'douyin' && douyinCheck && (
+        {cookieCheck && (
           <button
-            onClick={douyinCheck.onCheckInput}
-            disabled={!cookie.trim() || douyinCheck.isCheckingInput}
+            onClick={cookieCheck.onCheckInput}
+            disabled={!cookie.trim() || cookieCheck.isCheckingInput}
             className="px-3 py-2 bg-sunken rounded-lg text-sm font-medium text-fg-primary hover:bg-accent hover:text-white transition-all active:scale-[0.96] disabled:opacity-50"
             title="在添加前检测 Cookie 是否有效"
           >
-            {douyinCheck.isCheckingInput ? <Loader2 className="w-4 h-4 animate-spin" /> : '检测'}
+            {cookieCheck.isCheckingInput ? <Loader2 className="w-4 h-4 animate-spin" /> : '检测'}
           </button>
         )}
         <button
@@ -131,9 +132,9 @@ export function AccountExpandable({
         </button>
       </div>
       {cookieError && <div className="text-xs text-err">{cookieError}</div>}
-      {accountType === 'douyin' && douyinCheck?.inputResult && (
-        <div className={cn('text-xs', douyinCheck.inputResult.valid ? 'text-ok' : 'text-err')}>
-          {douyinCheck.inputResult.message}
+      {cookieCheck?.inputResult && (
+        <div className={cn('text-xs', cookieCheck.inputResult.valid ? 'text-ok' : 'text-err')}>
+          {cookieCheck.inputResult.message}
         </div>
       )}
 
@@ -165,7 +166,7 @@ export function AccountExpandable({
                       onDoubleClick={() => handleStartEditRemark(account.id, account.remark)}
                       title="双击编辑备注"
                     >
-                      {account.remark || `账号 ${index + 1}`}
+                      {account.remark || account.nickname || `账号 ${index + 1}`}
                     </div>
                   )}
                   <div className="text-xs text-fg-muted font-mono mt-0.5">
@@ -190,15 +191,15 @@ export function AccountExpandable({
                   )}>
                     {account.status === 'active' ? '可用' : account.status === 'inactive' ? '停用' : account.status === 'expired' ? '过期' : account.status}
                   </span>
-                  {accountType === 'douyin' && douyinCheck?.byId[account.id] && (
+                  {cookieCheck?.byId[account.id] && (
                     <span
-                      title={douyinCheck.byId[account.id].message}
+                      title={cookieCheck.byId[account.id].message}
                       className={cn(
                         "text-[11px] font-semibold px-2 py-0.5 rounded-full",
-                        douyinCheck.byId[account.id].valid ? 'bg-ok/10 text-ok' : 'bg-err/10 text-err'
+                        cookieCheck.byId[account.id].valid ? 'bg-ok/10 text-ok' : 'bg-err/10 text-err'
                       )}
                     >
-                      {douyinCheck.byId[account.id].valid ? '有效' : '失效'}
+                      {cookieCheck.byId[account.id].valid ? '有效' : '失效'}
                     </span>
                   )}
                   {onUpdateCookie && accountType === 'qwen' && (
@@ -215,14 +216,14 @@ export function AccountExpandable({
                       <KeyRound className="w-3.5 h-3.5" />
                     </button>
                   )}
-                  {accountType === 'douyin' && douyinCheck && (
+                  {cookieCheck && (
                     <button
-                      onClick={() => douyinCheck.onCheckAccount(account.id)}
-                      disabled={douyinCheck.checkingId === account.id}
+                      onClick={() => cookieCheck.onCheckAccount(account.id)}
+                      disabled={cookieCheck.checkingId === account.id}
                       className="p-1.5 rounded-lg hover:bg-accent/10 text-fg-muted hover:text-accent transition-colors"
                       title="检测 Cookie 是否有效"
                     >
-                      {douyinCheck.checkingId === account.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                      {cookieCheck.checkingId === account.id ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ShieldCheck className="w-3.5 h-3.5" />}
                     </button>
                   )}
                   <button

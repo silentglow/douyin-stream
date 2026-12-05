@@ -1,8 +1,14 @@
 import { apiClient } from '@/lib/api';
 import type { Creator } from '@/types';
 
-export const getCreators = async (signal?: AbortSignal): Promise<Creator[]> => {
-  const response = await apiClient.get('/creators', { params: { limit: 500 }, signal });
+export const getCreators = async (
+  force = false,
+  signal?: AbortSignal,
+): Promise<Creator[]> => {
+  const response = await apiClient.get('/creators', {
+    params: { limit: 500, ...(force ? { refresh: 1 } : {}) },
+    signal,
+  });
   return response.data;
 };
 

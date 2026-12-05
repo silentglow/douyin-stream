@@ -24,10 +24,15 @@ class AssetRepository:
 
     @staticmethod
     def find_by_id(asset_id: str) -> dict[str, Any] | None:
-        """按 ID 查询素材"""
+        """按 ID 查询素材（含视频路径，供重新转写等操作解析文件）。"""
         with get_db_connection() as conn:
+            source_url_select = get_source_url_column(conn)
             cursor = conn.execute(
-                "SELECT asset_id, creator_uid, title, video_status, transcript_status, transcript_path, transcript_preview, folder_path, is_read, is_starred, create_time, update_time FROM media_assets WHERE asset_id = ? LIMIT 1",
+                "SELECT asset_id, creator_uid, title, video_path, video_status, "
+                "transcript_status, transcript_path, transcript_preview, folder_path, "
+                "is_read, is_starred, create_time, update_time, "
+                f"{source_url_select} source_platform "
+                "FROM media_assets WHERE asset_id = ? LIMIT 1",
                 (asset_id,),
             )
             row = cursor.fetchone()
@@ -46,13 +51,18 @@ class AssetRepository:
 
     @staticmethod
     def count_pending_transcribe_by_creator(creator_uid: str) -> int:
-        """统计创作者下待转写的素材数量（video_status 为 downloaded/pending 且 transcript_status 为 pending/none/failed）。"""
+        """统计创作者下真正可转写的素材数量。
+
+        只算已下载（``video_status = 'downloaded'``）且未完成的素材。之前把
+        ``video_status = 'pending'``（只有元数据、视频根本没下载）也算进来，
+        导致界面显示“待转 N”远大于磁盘上真实存在的视频数。
+        """
         with get_db_connection() as conn:
             cursor = conn.execute(
                 """SELECT COUNT(1)
                    FROM media_assets
                    WHERE creator_uid = ?
-                     AND video_status IN ('downloaded', 'pending')
+                     AND video_status = 'downloaded'
                      AND transcript_status IN ('pending', 'none', 'failed')""",
                 (creator_uid,),
             )

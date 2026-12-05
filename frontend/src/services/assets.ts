@@ -15,9 +15,25 @@ export const getAssets = async (limit = 500, signal?: AbortSignal): Promise<Asse
   return (response.data as Asset[]).map(normalizeAsset);
 };
 
+/**
+ * 拉取某个创作者的全部素材。
+ *
+ * 后端单页上限是 500；创作者超过 500 条时旧实现会被截断，详情页的
+ * 「收录 / 已下载 / 未下载」随之算少。这里按 offset 翻页直到取完。
+ */
 export const getAssetsByCreator = async (creatorUid: string, signal?: AbortSignal): Promise<Asset[]> => {
-  const response = await apiClient.get(`/assets?creator_uid=${encodeURIComponent(creatorUid)}&limit=500`, { signal });
-  return (response.data as Asset[]).map(normalizeAsset);
+  const pageSize = 500;
+  const all: Asset[] = [];
+  for (let offset = 0; offset < pageSize * 40; offset += pageSize) {
+    const response = await apiClient.get('/assets', {
+      params: { creator_uid: creatorUid, limit: pageSize, offset },
+      signal,
+    });
+    const page = (response.data as Asset[]).map(normalizeAsset);
+    all.push(...page);
+    if (page.length < pageSize) break;
+  }
+  return all;
 };
 
 export const getRecentTranscripts = async (limit = 10, signal?: AbortSignal): Promise<Asset[]> => {
