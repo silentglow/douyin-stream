@@ -90,19 +90,29 @@ def get_settings():
     youtube_proxy = get_runtime_setting("youtube_proxy", "")
     bilibili_proxy = get_runtime_setting("bilibili_proxy", "")
     douyin_accounts_count = len(accounts)
-    douyin_primary_configured = get_config().has_cookie()
-    douyin_cookie_source = "pool" if douyin_accounts_count > 0 else ("config" if douyin_primary_configured else "none")
-    qwen_configured = has_qwen_auth_state()
     qwen_accounts_count = len(qwen_accounts)
     bilibili_accounts_count = len(bilibili_accounts)
     youtube_accounts_count = len(youtube_accounts)
-    can_download = (
-        douyin_primary_configured
-        or douyin_accounts_count > 0
-        or bilibili_accounts_count > 0
-        or youtube_accounts_count > 0
-    )
-    can_transcribe = qwen_configured or qwen_accounts_count > 0
+
+    def _active_count(rows: list[dict]) -> int:
+        return sum(1 for row in rows if row.get("status") == "active")
+
+    douyin_active_count = _active_count(accounts)
+    qwen_active_count = _active_count(qwen_accounts)
+    bilibili_active_count = _active_count(bilibili_accounts)
+    youtube_active_count = _active_count(youtube_accounts)
+
+    douyin_primary_configured = get_config().has_cookie()
+    douyin_cookie_source = "pool" if douyin_accounts_count > 0 else ("config" if douyin_primary_configured else "none")
+    qwen_configured = has_qwen_auth_state()
+    # qwen_configured 在池中有 active 账号或本地存在默认 storage state 时为 True；
+    # 若池内全部是 expired/invalid 账号，不能把“池里有记录”当成“可用”。
+    qwen_ready = qwen_active_count > 0 or (qwen_accounts_count == 0 and qwen_configured)
+    douyin_ready = douyin_primary_configured or douyin_active_count > 0
+    bilibili_ready = bilibili_active_count > 0
+    youtube_ready = youtube_active_count > 0
+    can_download = douyin_ready or bilibili_ready or youtube_ready
+    can_transcribe = qwen_ready
 
     return {
         "qwen_configured": qwen_configured,
@@ -120,14 +130,20 @@ def get_settings():
             "bilibili_proxy": bilibili_proxy,
         },
         "status_summary": {
-            "qwen_ready": qwen_configured or qwen_accounts_count > 0,
-            "douyin_ready": douyin_primary_configured or douyin_accounts_count > 0,
+            "qwen_ready": qwen_ready,
+            "douyin_ready": douyin_ready,
+            "bilibili_ready": bilibili_ready,
+            "youtube_ready": youtube_ready,
             "douyin_accounts_count": douyin_accounts_count,
+            "douyin_active_accounts_count": douyin_active_count,
             "douyin_primary_configured": douyin_primary_configured,
             "douyin_cookie_source": douyin_cookie_source,
             "qwen_accounts_count": qwen_accounts_count,
+            "qwen_active_accounts_count": qwen_active_count,
             "bilibili_accounts_count": bilibili_accounts_count,
+            "bilibili_active_accounts_count": bilibili_active_count,
             "youtube_accounts_count": youtube_accounts_count,
+            "youtube_active_accounts_count": youtube_active_count,
             "can_download": can_download,
             "can_transcribe": can_transcribe,
             "can_run_pipeline": can_download and can_transcribe,
@@ -154,15 +170,20 @@ async def add_douyin_account(req: DouyinAccountRequest):
     try:
         cookie = _validate_cookie_string(req.cookie_string)
         account_id = str(uuid.uuid4())
-        AccountRepository.create(account_id, "douyin", cookie, req.remark)
-        # 导入时顺带取一次昵称，便于在设置页识别账号
+        # 导入时顺带自检一次：确认过期则直接以 expired 入库，避免先显示可用再纠正
+        initial_status = "active"
+        nickname = ""
         try:
             from media_tools.douyin.core.cookie_check import check_douyin_cookie
 
             result = await check_douyin_cookie(cookie)
-            persist_nickname("douyin", account_id, result.nickname)
+            if result.status == "expired":
+                initial_status = "expired"
+            nickname = result.nickname or ""
         except Exception:  # noqa: BLE001 - 昵称获取失败不应阻塞账号导入
             logger.debug("抖音账号导入时获取昵称失败", exc_info=True)
+        AccountRepository.create(account_id, "douyin", cookie, req.remark, status=initial_status)
+        persist_nickname("douyin", account_id, nickname)
         return {"status": "success", "account_id": account_id}
     except HTTPException:
         raise
@@ -201,14 +222,19 @@ def add_bilibili_account(req: BilibiliAccountRequest):
     try:
         cookie = _validate_cookie_string(req.cookie_string)
         account_id = str(uuid.uuid4())
-        AccountRepository.create(account_id, "bilibili", cookie, req.remark)
-        # 导入时顺带取一次昵称，便于在设置页识别账号
+        # 导入时顺带自检一次：确认过期则直接以 expired 入库
+        initial_status = "active"
+        nickname = ""
         try:
             proxy = normalize_download_proxy(get_app_config().bilibili_proxy)
             result = check_bilibili_cookie(cookie, proxy=proxy)
-            persist_nickname("bilibili", account_id, result.nickname)
+            if result.status == "expired":
+                initial_status = "expired"
+            nickname = result.nickname or ""
         except Exception:  # noqa: BLE001 - 昵称获取失败不应阻塞账号导入
             logger.debug("B站账号导入时获取昵称失败", exc_info=True)
+        AccountRepository.create(account_id, "bilibili", cookie, req.remark, status=initial_status)
+        persist_nickname("bilibili", account_id, nickname)
         return {"status": "success", "account_id": account_id}
     except HTTPException:
         raise

@@ -16,6 +16,7 @@ from __future__ import annotations
 HTTP 错误响应）——已在 core.exceptions 中重命名为 TranscribeApiError 消除歧义。
 """
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 
@@ -76,7 +77,20 @@ def classify_error(error: Exception) -> ErrorType:
 
     if any(
         kw in error_msg
-        for kw in ["auth", "unauthorized", "401", "403", "credential", "permission denied", "账号权限不足", "权限不足"]
+        for kw in [
+            "auth",
+            "unauthorized",
+            "401",
+            "403",
+            "credential",
+            "permission denied",
+            "账号权限不足",
+            "权限不足",
+            "未登录",
+            "not_login",
+            "notloggedin",
+            "qwennotloggedinerror",
+        ]
     ):
         return ErrorType.AUTH
     if "token" in error_msg and any(kw in error_msg for kw in ["expired", "invalid", "unauthorized", "401", "403"]):
@@ -192,7 +206,35 @@ class TranscribeErrorClassifier:
     def classify(cls, error_message: str) -> ErrorInfo:
         error_msg = str(error_message).lower()
 
+        # 鉴权错误优先：避免 "401" 里的子串 "40" 被误判为服务不可用，
+        # 也避免 failReason 里写“未登录”时被当成平台故障而不切号。
+        if (
+            any(
+                kw in error_msg
+                for kw in (
+                    "auth",
+                    "unauthorized",
+                    "未登录",
+                    "账号权限不足",
+                    "权限不足",
+                    "not_login",
+                    "notloggedin",
+                    "auth_error",
+                )
+            )
+            or re.search(r"\b401\b", error_msg)
+        ):
+            return cls._error_mapping["auth"]
+
+        # 千问业务状态码必须带 recordStatus= 上下文，不能裸匹配 "40"/"41"
+        if re.search(r"recordstatus\s*=\s*40\b", error_msg) or "service_unavailable" in error_msg:
+            return cls._error_mapping["40"]
+        if re.search(r"recordstatus\s*=\s*41\b", error_msg) or "unsupported_format" in error_msg:
+            return cls._error_mapping["41"]
+
         for code, info in cls._error_mapping.items():
+            if code in ("40", "41"):
+                continue
             if code in error_msg or (info.error_code and info.error_code.lower() in error_msg):
                 return info
 
@@ -200,7 +242,7 @@ class TranscribeErrorClassifier:
             return cls._error_mapping["network"]
         if "timeout" in error_msg:
             return cls._error_mapping["timeout"]
-        if "auth" in error_msg or "cookie" in error_msg or "permission" in error_msg or "权限" in error_msg:
+        if "cookie" in error_msg or "permission" in error_msg or "权限" in error_msg:
             return cls._error_mapping["auth"]
         if "quota" in error_msg or ("limit" in error_msg and "exceed" in error_msg):
             return cls._error_mapping["quota"]

@@ -84,13 +84,19 @@ class CookieManager:
             return
         try:
             with get_db_connection() as conn:
-                conn.execute(
+                cursor = conn.execute(
                     "UPDATE Accounts_Pool SET status = ? WHERE platform = ? AND account_id = ?",
                     (status, platform, account_id),
                 )
                 conn.commit()
+                if cursor.rowcount == 0:
+                    logger.warning(
+                        f"标记账号状态未命中任何记录: platform={platform}, account_id={account_id}, status={status}"
+                    )
+                else:
+                    logger.info(f"账号状态已更新: platform={platform}, account_id={account_id}, status={status}")
         except (sqlite3.Error, OSError) as e:
-            logger.warning(f"标记账号状态失败: platform={platform}, account_id={account_id}, error={e}")
+            logger.error(f"标记账号状态失败: platform={platform}, account_id={account_id}, status={status}, error={e}")
 
     def list_accounts(self, platform: str) -> list[CookieAccount]:
         if platform not in SUPPORTED_PLATFORMS:

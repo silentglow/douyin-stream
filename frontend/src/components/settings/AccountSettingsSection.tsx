@@ -82,6 +82,14 @@ interface AccountSettingsSectionProps {
   isDeleting: string | null;
 }
 
+function formatPoolSummary(accounts: Array<{ status: string }> | undefined, primaryConfigured = false): string {
+  const list = accounts || [];
+  if (list.length === 0) return primaryConfigured ? '已配置' : '未配置';
+  const active = list.filter((a) => a.status === 'active').length;
+  if (active === 0) return `全部过期（共 ${list.length} 个）`;
+  return `${active} 个可用 / 共 ${list.length} 个`;
+}
+
 export function AccountSettingsSection({
   settings,
   douyinReady,
@@ -158,7 +166,7 @@ export function AccountSettingsSection({
         icon={<Users className="w-4 h-4 text-warn" />}
         iconBg="bg-warn/10"
         label="抖音 Cookie"
-        value={douyinReady ? `${(settings?.douyin_accounts || []).length} 个账号` : '未配置'}
+        value={formatPoolSummary(settings?.douyin_accounts, douyinReady)}
       >
         <AccountExpandable
           accounts={settings?.douyin_accounts || []}
@@ -200,7 +208,7 @@ export function AccountSettingsSection({
         icon={<Users className="w-4 h-4 text-warn" />}
         iconBg="bg-warn/10"
         label="B 站 Cookie"
-        value={bilibiliReady ? `${(settings?.bilibili_accounts || []).length} 个账号` : '未配置'}
+        value={formatPoolSummary(settings?.bilibili_accounts, bilibiliReady)}
       >
         <AccountExpandable
           accounts={settings?.bilibili_accounts || []}
@@ -242,7 +250,7 @@ export function AccountSettingsSection({
         icon={<Users className="w-4 h-4 text-warn" />}
         iconBg="bg-warn/10"
         label="YouTube Cookie"
-        value={youtubeReady ? `${(settings?.youtube_accounts || []).length} 个账号` : '未配置'}
+        value={formatPoolSummary(settings?.youtube_accounts, youtubeReady)}
       >
         <AccountExpandable
           accounts={settings?.youtube_accounts || []}
@@ -276,10 +284,14 @@ export function AccountSettingsSection({
         icon={<KeyRound className="w-4 h-4 text-accent" />}
         iconBg="bg-accent/10"
         label="Qwen 账号池"
-        value={qwenReady ? (() => {
+        value={(() => {
+          const list = settings?.qwen_accounts || [];
+          if (list.length === 0) return qwenReady ? '已配置' : '未配置';
+          const active = list.filter((a) => a.status === 'active').length;
+          if (active === 0) return `全部过期（共 ${list.length} 个）`;
           const total = Object.values(qwenRemainingHoursById).reduce((s, v) => s + v, 0);
-          return `${total}h / ${(settings?.qwen_accounts || []).length} 个账号`;
-        })() : '未配置'}
+          return `${total}h · ${active} 个可用 / 共 ${list.length} 个`;
+        })()}
       >
         <AccountExpandable
           accounts={settings?.qwen_accounts || []}

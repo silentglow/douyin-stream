@@ -91,18 +91,69 @@ def test_cookie_check_endpoint(mock_check):
 
 @patch("media_tools.accounts.repository.persist_nickname")
 @patch("media_tools.core.cookie_manager.get_cookie_manager")
+@patch("media_tools.accounts.repository.AccountRepository.get_cookie_data", return_value="sessionid=abc; UIFID=x")
 @patch("media_tools.douyin.core.cookie_check.check_douyin_cookie", new_callable=AsyncMock)
-def test_cookie_check_persists_nickname_for_account(mock_check, mock_get_manager, mock_persist):
+def test_cookie_check_persists_nickname_for_account(
+    mock_check, mock_get_cookie_data, mock_get_manager, mock_persist
+):
     from media_tools.douyin.core.cookie_check import DouyinCookieCheckResult
 
-    mock_get_manager.return_value.get_cookie.return_value = "sessionid=abc; UIFID=x"
     mock_check.return_value = DouyinCookieCheckResult(True, "valid", "Cookie 有效", 200, nickname="测试昵称")
 
     client = TestClient(app)
     response = client.post("/api/v1/douyin/cookie/check", json={"account_id": "acc-1"})
 
     assert response.status_code == 200
+    mock_get_cookie_data.assert_called_once_with("acc-1", "douyin")
+    mock_get_manager.return_value.get_cookie.assert_not_called()
+    mock_get_manager.return_value.mark_account_status.assert_called_once_with("douyin", "acc-1", "active")
     mock_persist.assert_called_once_with("douyin", "acc-1", "测试昵称")
+
+
+@patch("media_tools.accounts.repository.persist_nickname")
+@patch("media_tools.core.cookie_manager.get_cookie_manager")
+@patch("media_tools.accounts.repository.AccountRepository.get_cookie_data", return_value="sessionid=stale; UIFID=x")
+@patch("media_tools.douyin.core.cookie_check.check_douyin_cookie", new_callable=AsyncMock)
+def test_cookie_check_marks_expired_account(
+    mock_check, mock_get_cookie_data, mock_get_manager, mock_persist
+):
+    from media_tools.douyin.core.cookie_check import DouyinCookieCheckResult
+
+    mock_check.return_value = DouyinCookieCheckResult(False, "expired", "未登录", 200)
+
+    client = TestClient(app)
+    response = client.post("/api/v1/douyin/cookie/check", json={"account_id": "acc-expired"})
+
+    assert response.status_code == 200
+    assert response.json()["result"]["status"] == "expired"
+    mock_get_manager.return_value.mark_account_status.assert_called_once_with("douyin", "acc-expired", "expired")
+    mock_persist.assert_not_called()
+
+
+@patch("media_tools.core.cookie_manager.get_cookie_manager")
+@patch("media_tools.accounts.repository.AccountRepository.get_cookie_data", return_value="sessionid=abc; UIFID=x")
+@patch("media_tools.douyin.core.cookie_check.check_douyin_cookie", new_callable=AsyncMock)
+def test_cookie_check_blocked_does_not_change_account_status(
+    mock_check, mock_get_cookie_data, mock_get_manager
+):
+    from media_tools.douyin.core.cookie_check import DouyinCookieCheckResult
+
+    mock_check.return_value = DouyinCookieCheckResult(False, "blocked", "风控拦截", 403)
+
+    client = TestClient(app)
+    response = client.post("/api/v1/douyin/cookie/check", json={"account_id": "acc-blocked"})
+
+    assert response.status_code == 200
+    mock_get_manager.return_value.mark_account_status.assert_not_called()
+
+
+@patch("media_tools.core.cookie_manager.get_cookie_manager")
+@patch("media_tools.accounts.repository.AccountRepository.get_cookie_data", return_value="")
+def test_cookie_check_missing_account_returns_404(mock_get_cookie_data, mock_get_manager):
+    client = TestClient(app)
+    response = client.post("/api/v1/douyin/cookie/check", json={"account_id": "missing"})
+
+    assert response.status_code == 404
 
 
 @patch("media_tools.api.routers.settings.persist_nickname")

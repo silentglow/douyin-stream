@@ -86,9 +86,12 @@ def _resolve_douyin_cookie(cookie_string: str | None, account_id: str | None) ->
 
     manager = get_cookie_manager()
     if account_id:
-        cookie = manager.get_cookie("douyin", account_id=account_id)
+        # 自检需要能读取已标记 expired 的账号，便于更新 Cookie 后复检恢复。
+        from media_tools.accounts.repository import AccountRepository
+
+        cookie = AccountRepository.get_cookie_data(account_id, "douyin")
         if not cookie:
-            raise HTTPException(status_code=404, detail="抖音账号不存在或已停用")
+            raise HTTPException(status_code=404, detail="抖音账号不存在")
         return cookie, "account", account_id
 
     account = manager.get_active_account("douyin")
@@ -110,6 +113,10 @@ async def check_cookie(req: CookieCheckRequest | None = None):
     req = req or CookieCheckRequest()
     cookie, source, account_id = _resolve_douyin_cookie(req.cookie_string, req.account_id)
     result = await check_douyin_cookie(cookie)
+    if account_id and result.status in ("valid", "expired"):
+        from media_tools.core.cookie_manager import get_cookie_manager as _get_cm
+
+        _get_cm().mark_account_status("douyin", account_id, "active" if result.valid else "expired")
     if account_id and result.valid:
         from media_tools.accounts.repository import persist_nickname
 

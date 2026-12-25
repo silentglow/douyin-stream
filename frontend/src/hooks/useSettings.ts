@@ -116,8 +116,10 @@ export function useSettings() {
   }, [settings]);
 
   // Load Qwen quota
+  const qwenReady = settings?.status_summary?.qwen_ready ?? false;
+  const qwenAccounts = settings?.qwen_accounts;
   const loadQwenStatus = useCallback(async () => {
-    if (!settings?.status_summary?.qwen_ready) return;
+    if (!qwenReady) return;
     setIsLoadingQwenStatus(true);
     setQwenStatusError('');
     try {
@@ -130,15 +132,22 @@ export function useSettings() {
       setQwenRemainingHoursById(map);
       if (res.status !== 'success') {
         setQwenStatusError(res.message || '额度服务不可用');
-      } else if ((res.accounts || []).length === 0 && (settings?.qwen_accounts?.length || 0) > 0) {
+      } else if ((res.accounts || []).length === 0 && (qwenAccounts?.length || 0) > 0) {
         setQwenStatusError('额度接口返回空账号列表');
+      } else {
+        // 额度查询会把确认未登录的账号标记为 expired，本地徽标状态不一致时再刷新一次
+        const localStatuses = new Map((qwenAccounts || []).map((a) => [a.id, a.status]));
+        const mismatched = (res.accounts || []).some(
+          (a) => a.account_id && localStatuses.has(a.account_id) && localStatuses.get(a.account_id) !== a.status
+        );
+        if (mismatched) await refreshSettings(true);
       }
     } catch {
       setQwenStatusError('额度获取失败');
     } finally {
       setIsLoadingQwenStatus(false);
     }
-  }, [settings?.status_summary?.qwen_ready, settings?.qwen_accounts]);
+  }, [qwenReady, qwenAccounts, refreshSettings]);
 
   useEffect(() => { loadQwenStatus(); }, [loadQwenStatus]);
 
@@ -231,8 +240,8 @@ export function useSettings() {
       setDouyinCookieChecks((prev) => ({ ...prev, [id]: res.result }));
       if (res.result.valid) toast.success(res.result.message);
       else toast.error(res.result.message);
-      // 后端会把检测到的昵称写回账号，刷新以更新账号名称
-      if (res.result.valid) await refreshSettings(true);
+      // 后端会把检测结果写回账号状态/昵称，无论有效或过期都刷新徽标
+      await refreshSettings(true);
     } catch {
       toast.error('检测失败，请稍后重试');
     } finally {
@@ -294,8 +303,9 @@ export function useSettings() {
   // 输入框内容变化时清除上一次的检测结果
   useEffect(() => { setBilibiliInputCheck(null); }, [bilibiliCookie]);
 
-  // 老账号没有昵称时静默补一次，让设置页能显示平台昵称而不是"账号 N"。
-  const nicknameBackfillRef = useRef<Set<string>>(new Set());
+  // 进入设置页时对本轮尚未自检过的可用抖音/B站账号静默自检一次：
+  // 既能把后台陈旧的“可用”纠正为真实的过期状态，也能顺带补齐缺失的昵称。
+  const autoCheckedAccountsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!settings) return;
     const targets = [
@@ -304,9 +314,7 @@ export function useSettings() {
     ].filter(
       ({ platform, account }) =>
         account.status === 'active' &&
-        !account.nickname &&
-        !account.remark &&
-        !nicknameBackfillRef.current.has(`${platform}:${account.id}`)
+        !autoCheckedAccountsRef.current.has(`${platform}:${account.id}`)
     );
     if (targets.length === 0) return;
 
@@ -314,22 +322,24 @@ export function useSettings() {
     const run = async () => {
       let changed = false;
       for (const { platform, account } of targets) {
-        nicknameBackfillRef.current.add(`${platform}:${account.id}`);
+        if (cancelled) return;
+        autoCheckedAccountsRef.current.add(`${platform}:${account.id}`);
         try {
           const res =
             platform === 'bilibili'
               ? await checkBilibiliCookie({ account: account.id })
               : await checkDouyinCookie({ account: account.id });
+          if (cancelled) return;
           if (platform === 'bilibili') {
             setBilibiliCookieChecks((prev) => ({ ...prev, [account.id]: res.result }));
           } else {
             setDouyinCookieChecks((prev) => ({ ...prev, [account.id]: res.result }));
           }
-          // B站检测会把有效/过期写回账号状态，需要刷新徽标；昵称写回也需要刷新。
-          if (res.result.nickname) changed = true;
-          if (platform === 'bilibili' && (res.result.valid || res.result.status === 'expired')) changed = true;
+          // 自检为 valid/expired 时后端已写回状态；昵称有变化时也刷新
+          if (res.result.valid || res.result.status === 'expired') changed = true;
+          if (res.result.nickname && res.result.nickname !== account.nickname) changed = true;
         } catch {
-          // 静默失败：下次进入设置页再试
+          // 自检请求失败（如网络异常）不改账号状态，下次进入设置页再试
         }
       }
       if (changed && !cancelled) await refreshSettings(true);
@@ -488,21 +498,32 @@ export function useSettings() {
   const handleClaimQuota = useCallback(async () => {
     setIsClaimingQuota(true);
     try {
-      await claimQwenQuota();
-      toast.success('额度领取成功');
-      const res = await getQwenStatus();
-      const map: Record<string, number> = {};
-      for (const a of res.accounts || []) {
-        const id = a.account_id;
-        if (id) map[id] = a.remaining_hours;
+      const res = await claimQwenQuota();
+      const results = res.results || [];
+      const claimedCount = results.filter((r) => r.status === 'claimed').length;
+      const expiredCount = results.filter((r) => r.status === 'expired').length;
+      const errorCount = results.filter((r) => r.status === 'error').length;
+
+      if (expiredCount > 0) {
+        toast.warning(`${expiredCount} 个千问账号 Cookie 已失效，已标记为过期`);
       }
-      setQwenRemainingHoursById(map);
+      if (claimedCount > 0) {
+        toast.success(`成功领取 ${claimedCount} 个账号的额度`);
+      }
+      if (errorCount > 0) {
+        toast.error(`${errorCount} 个账号领取异常，请查看日志`);
+      }
+      if (claimedCount === 0 && expiredCount === 0 && errorCount === 0) {
+        toast.info('未领到新额度（今日可能已领过、额度已达上限或无可用的千问账号）');
+      }
+      await loadQwenStatus();
+      await refreshSettings(true);
     } catch {
       toast.error('领取失败');
     } finally {
       setIsClaimingQuota(false);
     }
-  }, []);
+  }, [loadQwenStatus, refreshSettings]);
 
   const handleSaveRemark = useCallback(async (type: string, id: string, remark: string) => {
     try {
@@ -574,6 +595,7 @@ export function useSettings() {
     qwenRemainingHoursById,
     isLoadingQwenStatus,
     qwenStatusError,
+    loadQwenStatus,
     schedules,
     isLoadingSchedules,
     newCronExpr,

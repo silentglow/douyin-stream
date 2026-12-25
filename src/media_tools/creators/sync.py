@@ -456,11 +456,11 @@ class CreatorSyncWorker(BaseWorker):
             last_result.update(result)
             cookie_warning = result.get("cookie_warning")
             if cookie_warning:
-                await self.report_progress(
-                    0.5,
-                    f"B站 Cookie 已失效，本次以匿名方式下载：{cookie_warning}",
-                    stage="downloading",
-                )
+                if result.get("cookie_status") == "blocked":
+                    msg = f"B站请求被风控拦截，本次以匿名方式下载：{cookie_warning}"
+                else:
+                    msg = f"B站 Cookie 已失效，本次以匿名方式下载：{cookie_warning}"
+                await self.report_progress(0.5, msg, stage="downloading")
             if result.get("success") is False:
                 err = str(result.get("error") or "未知错误")
                 if "412" in err:

@@ -18,12 +18,18 @@ export const getSettings = async (signal?: AbortSignal): Promise<{
   status_summary: {
     qwen_ready: boolean;
     douyin_ready: boolean;
+    bilibili_ready: boolean;
+    youtube_ready: boolean;
     douyin_accounts_count: number;
+    douyin_active_accounts_count: number;
     douyin_primary_configured: boolean;
     douyin_cookie_source: 'config' | 'pool' | 'none';
     qwen_accounts_count: number;
+    qwen_active_accounts_count: number;
     bilibili_accounts_count: number;
+    bilibili_active_accounts_count: number;
     youtube_accounts_count: number;
+    youtube_active_accounts_count: number;
     can_download: boolean;
     can_transcribe: boolean;
     can_run_pipeline: boolean;
@@ -160,7 +166,9 @@ export const getQwenStatus = async (signal?: AbortSignal): Promise<import('@/typ
   return response.data;
 };
 
-export const claimQwenQuota = async (signal?: AbortSignal) => {
+export const claimQwenQuota = async (
+  signal?: AbortSignal
+): Promise<{ status: string; results: Array<{ account_id: string; status: string; reason: string }> }> => {
   const response = await apiClient.post('/settings/qwen/claim', null, { signal });
   return response.data;
 };

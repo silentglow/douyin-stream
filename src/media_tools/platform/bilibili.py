@@ -228,12 +228,14 @@ def download_up_by_url(
 
     cookie, cookie_account_id = get_bilibili_cookie_and_account()
     cookie_warning: str | None = None
+    cookie_status: str | None = None
     if cookie:
         cookie_check = check_bilibili_cookie(cookie, proxy=proxy)
         if cookie_check.status in (STATUS_EXPIRED, STATUS_BLOCKED):
             # 过期 Cookie 里的 SESSDATA/buvid3/DedeUserID 会让 B站直接返回 412，
             # 连公开视频都无法下载。这里回退到匿名下载，至少保证任务能继续。
             cookie_warning = cookie_check.message
+            cookie_status = cookie_check.status
             logger.warning(
                 "[B站下载] Cookie 不可用：%s；本次回退为匿名下载（清晰度可能受限）。"
                 "请在「系统设置 → B站账号」重新导入 Cookie。",
@@ -475,6 +477,8 @@ def download_up_by_url(
         failure_result: dict[str, Any] = {"success": False, "new_files": [], "error": detail}
         if cookie_warning:
             failure_result["cookie_warning"] = cookie_warning
+        if cookie_status:
+            failure_result["cookie_status"] = cookie_status
         return failure_result
 
     # 尝试从 info 中提取 uploader 信息（如果 hook 没有捕获到）
@@ -546,6 +550,8 @@ def download_up_by_url(
         failure_result = {"success": False, "new_files": [], "error": detail}
         if cookie_warning:
             failure_result["cookie_warning"] = cookie_warning
+        if cookie_status:
+            failure_result["cookie_status"] = cookie_status
         return failure_result
 
     # 输出结构化总结日志
@@ -588,6 +594,8 @@ def download_up_by_url(
     result: dict[str, Any] = {"success": True, "new_files": new_files}
     if cookie_warning:
         result["cookie_warning"] = cookie_warning
+    if cookie_status:
+        result["cookie_status"] = cookie_status
     if uploader_info:
         result["uploader"] = {
             "nickname": uploader_info.nickname,

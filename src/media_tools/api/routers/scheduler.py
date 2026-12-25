@@ -39,6 +39,56 @@ def _run_scan_all_following():
         logger.error(f"Scheduled task 'full sync all following' failed: {e}")
 
 
+def _auto_claim_qwen_quota() -> None:
+    """每日定时领取千问额度：逐账号隔离异常，确认未登录时写回 expired。"""
+    try:
+        import asyncio
+        from pathlib import Path
+
+        from media_tools.accounts.db_account_pool import (
+            build_qwen_auth_state_path_for_account,
+            load_qwen_accounts_from_db,
+        )
+        from media_tools.accounts.quota import has_claimed_equity_today
+        from media_tools.accounts.status import claim_qwen_quota_for_account
+
+        targets = load_qwen_accounts_from_db()
+        logger.info(f"[定时额度领取] 开始，共 {len(targets)} 个账号")
+
+        loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(loop)
+            for target in targets:
+                account_id = target.account_id
+                remark = getattr(target, "remark", "") or account_id[:8]
+                if target.status != "active":
+                    logger.info(f"[定时额度领取] {remark}: 跳过（账号状态 {target.status}）")
+                    continue
+                if has_claimed_equity_today(account_id):
+                    logger.info(f"[定时额度领取] {remark}: 跳过（今日已领取）")
+                    continue
+                auth_state_path = (
+                    Path(target.auth_state_path)
+                    if str(target.auth_state_path or "").strip()
+                    else build_qwen_auth_state_path_for_account(account_id)
+                )
+                loop.run_until_complete(
+                    claim_qwen_quota_for_account(
+                        account_id=account_id,
+                        auth_state_path=auth_state_path,
+                        remark=remark,
+                        force=False,
+                        log_prefix="[定时额度领取]",
+                    )
+                )
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
+        logger.info("[定时额度领取] 完成")
+    except (RuntimeError, OSError, ValueError) as e:
+        logger.error(f"[定时额度领取] 失败: {e}")
+
+
 def _register_system_jobs() -> None:
     # Register periodic stale task cleanup (every 10 minutes)
     from media_tools.scheduler.ops import cleanup_stale_tasks
@@ -59,68 +109,6 @@ def _register_system_jobs() -> None:
         replace_existing=True,
         max_instances=1,
     )
-
-    # Auto-claim Qwen daily quota at 08:05
-    def _auto_claim_qwen_quota():
-        try:
-            import asyncio
-            from pathlib import Path
-
-            from media_tools.accounts.db_account_pool import (
-                build_qwen_auth_state_path_for_account,
-                load_qwen_accounts_from_db,
-            )
-            from media_tools.accounts.quota import claim_equity_quota, has_claimed_equity_today
-
-            targets = load_qwen_accounts_from_db()
-            logger.info(f"[定时额度领取] 开始，共 {len(targets)} 个账号")
-
-            try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                for target in targets:
-                    account_id = target.account_id
-                    remark = getattr(target, "remark", "") or account_id[:8]
-                    if target.status != "active":
-                        logger.info(f"[定时额度领取] {remark}: 跳过（账号状态 {target.status}）")
-                        continue
-                    if has_claimed_equity_today(account_id):
-                        logger.info(f"[定时额度领取] {remark}: 跳过（今日已领取）")
-                        continue
-                    auth_state_path = (
-                        Path(target.auth_state_path)
-                        if str(target.auth_state_path).strip()
-                        else build_qwen_auth_state_path_for_account(account_id)
-                    )
-                    result = loop.run_until_complete(
-                        claim_equity_quota(account_id=account_id, auth_state_path=auth_state_path)
-                    )
-                    if result.claimed:
-                        before = result.before_snapshot.remaining_upload if result.before_snapshot else "?"
-                        after = result.after_snapshot.remaining_upload if result.after_snapshot else "?"
-                        delta = (
-                            result.after_snapshot.remaining_upload - result.before_snapshot.remaining_upload
-                            if result.before_snapshot and result.after_snapshot
-                            else "?"
-                        )
-                        logger.info(f"[定时额度领取] {remark}: 领取成功（额度 {before} → {after}, +{delta} 分钟）")
-                    elif result.reason == "quota-unchanged":
-                        before = result.before_snapshot.remaining_upload if result.before_snapshot else "?"
-                        after = result.after_snapshot.remaining_upload if result.after_snapshot else "?"
-                        logger.warning(
-                            f"[定时额度领取] {remark}: 未领到（额度未变化 {before} → {after}，可能 cookie 失效或 API 已变更）"
-                        )
-                    else:
-                        logger.info(f"[定时额度领取] {remark}: 跳过（{result.reason}）")
-            finally:
-                asyncio.set_event_loop(None)
-                try:
-                    loop.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            logger.info("[定时额度领取] 完成")
-        except (RuntimeError, OSError, ValueError) as e:
-            logger.error(f"[定时额度领取] 失败: {e}")
 
     scheduler.add_job(
         _auto_claim_qwen_quota,

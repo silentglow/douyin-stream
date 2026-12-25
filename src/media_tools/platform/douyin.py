@@ -114,6 +114,47 @@ def _get_f2_kwargs() -> dict:
     return _build_f2_kwargs()
 
 
+def _find_active_douyin_account_id_by_cookie(cookie: str) -> str:
+    """按 Cookie 字符串匹配池内 active 抖音账号 ID（找不到返回空串）。"""
+    if not cookie:
+        return ""
+    try:
+        from media_tools.core.cookie_manager import get_cookie_manager
+
+        for account in get_cookie_manager().list_accounts("douyin"):
+            if account.status == "active" and account.cookie_data and account.cookie_data == cookie:
+                return account.account_id
+    except Exception:  # noqa: BLE001 - 查询失败不影响下载主流程
+        logger.debug("匹配抖音 Cookie 所属账号失败", exc_info=True)
+    return ""
+
+
+async def _confirm_and_mark_douyin_expired(cookie: str, account_id: str) -> bool:
+    """下载异常后复检 Cookie：仅当自检明确返回 expired 时写回过期状态。
+
+    风控（blocked）、网络超时（error）等一律不改状态，避免误标。
+    """
+    if not cookie or not account_id:
+        return False
+    try:
+        from media_tools.douyin.core.cookie_check import check_douyin_cookie
+
+        result = await check_douyin_cookie(cookie)
+    except Exception:  # noqa: BLE001 - 自检失败不误标
+        logger.debug("抖音运行期 Cookie 复检异常", exc_info=True)
+        return False
+    if result.status == "expired":
+        try:
+            from media_tools.core.cookie_manager import get_cookie_manager
+
+            get_cookie_manager().mark_account_status("douyin", account_id, "expired")
+            logger.warning(f"抖音账号 {account_id} Cookie 已确认失效，已标记为过期")
+            return True
+        except Exception:  # noqa: BLE001
+            logger.debug("抖音过期状态写回失败", exc_info=True)
+    return False
+
+
 def _ensure_f2_download_root(downloads_path: Path) -> Path:
     """确保 F2 下载根目录存在。
 
@@ -677,6 +718,7 @@ async def _download_with_stats(
 
     logger.info(f"开始下载: {url}")
     kwargs = _get_f2_kwargs()
+    cookie_account_id = _find_active_douyin_account_id_by_cookie(str(kwargs.get("cookie") or ""))
     kwargs["url"] = url
 
     if max_counts:
@@ -716,8 +758,10 @@ async def _download_with_stats(
     except (RuntimeError, OSError, ValueError) as e:
         logger.error(f"解析 sec_user_id 失败: {e}")
         logger.info(error("[错误] 无法解析用户 ID"))
+        marked = await _confirm_and_mark_douyin_expired(str(kwargs.get("cookie") or ""), cookie_account_id)
+        hint = "（抖音 Cookie 已确认过期并已标记为过期，请在设置中更新）" if marked else ""
         if task_id:
-            add_download_error(task_id, url, f"解析用户ID失败: {e}")
+            add_download_error(task_id, url, f"解析用户ID失败: {e}{hint}")
             update_stage(task_id, Stage.FAILED)
         return False
 
@@ -981,6 +1025,8 @@ async def _download_with_stats(
             add_download_error(task_id, url, silent_fail_error)
 
     final_error = fetch_error or incomplete_fetch_error or silent_fail_error
+    if final_error and await _confirm_and_mark_douyin_expired(str(kwargs.get("cookie") or ""), cookie_account_id):
+        final_error = f"{final_error}（抖音 Cookie 已确认过期并已标记为过期，请在设置中更新）"
     if task_id:
         update_stage(task_id, Stage.FAILED if final_error else Stage.COMPLETED)
 

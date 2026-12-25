@@ -328,13 +328,16 @@ class OrchestratorV2:
         # SERVICE_UNAVAILABLE 是平台级问题（如 recordStatus=40），切换账号无意义
         if error_type == ErrorType.SERVICE_UNAVAILABLE:
             return False
-        if error_type not in (ErrorType.AUTH, ErrorType.QUOTA):
+        # 登录态失效必须切号并把当前账号标记为 expired，不受 retryable 标志影响
+        if error_type == ErrorType.AUTH:
+            return True
+        if error_type != ErrorType.QUOTA:
             return False
         from media_tools.transcribe.errors import TranscribeError
 
         if isinstance(exc, TranscribeError):
             return exc.error_info.retryable
-        return error_type == ErrorType.AUTH
+        return False
 
     async def transcribe_with_retry(
         self,

@@ -17,6 +17,31 @@ from media_tools.transcribe.config import load_config
 logger = logging.getLogger(__name__)
 
 
+class QwenNotLoggedInError(RuntimeError):
+    """Qwen 接口明确返回未登录（Cookie 已失效）。"""
+
+
+_QUOTA_NOT_LOGIN_CODES = {"NOT_LOGIN", "NOT_LOGIN_ERR", "UNAUTHORIZED", "LOGIN_REQUIRED"}
+
+
+def _raise_if_not_login(payload: Any) -> None:
+    if not isinstance(payload, dict):
+        return
+    code = str(payload.get("errorCode") or "").upper()
+    msg = str(payload.get("errorMsg") or payload.get("message") or "")
+    if code in _QUOTA_NOT_LOGIN_CODES or (payload.get("success") is False and "未登录" in msg):
+        raise QwenNotLoggedInError(f"账号权限不足: {msg or '未登录'}")
+
+
+async def _post_json(api: Any, url: str, body: Any, headers: dict[str, str]) -> Any:
+    try:
+        return await api_json(api, url, body, headers)
+    except RuntimeError as e:
+        if "API request failed: 401" in str(e):
+            raise QwenNotLoggedInError(f"账号权限不足: {e}") from e
+        raise
+
+
 @dataclass(frozen=True)
 class QuotaSnapshot:
     raw: Any
@@ -149,7 +174,7 @@ async def get_quota_snapshot(
     )
     api = RequestsApiContext(cookie_string=resolved_cookie)
     try:
-        quota_json = await api_json(
+        quota_json = await _post_json(
             api,
             "https://api.qianwen.com/growth/user/benefit/base",
             {"requestId": str(uuid.uuid4())},
@@ -158,12 +183,8 @@ async def get_quota_snapshot(
     finally:
         await api.dispose()
 
-    # API 返回登录错误时直接抛出，让上层识别为 AUTH 错误
-    if isinstance(quota_json, dict) and quota_json.get("errorCode") == "NOT_LOGIN":
-        from media_tools.transcribe.errors import TranscribeErrorClassifier
-
-        error_info = TranscribeErrorClassifier.classify("账号权限不足")
-        raise RuntimeError(f"{error_info.message}: {quota_json.get('errorMsg', '未登录')}")
+    # API 返回登录错误时直接抛出，让上层识别为鉴权失效并写回 expired
+    _raise_if_not_login(quota_json)
 
     data = quota_json.get("data", []) if isinstance(quota_json, dict) else []
     tingwu_benefit = {}
@@ -259,18 +280,20 @@ async def trigger_equity_claim_via_api(*, cookie_string: str) -> dict[str, Any]:
             "platform": "QIANWEN",
             "bx-v": "2.5.36",
         }
-        center_result = await api_json(
+        center_result = await _post_json(
             api,
             "https://api.qianwen.com/growth/user/task/benefit/center/list",
             payload,
             headers,
         )
-        reward_result = await api_json(
+        reward_result = await _post_json(
             api,
             "https://api.qianwen.com/growth/user/task/reward/notice",
             payload,
             headers,
         )
+        _raise_if_not_login(center_result)
+        _raise_if_not_login(reward_result)
     finally:
         await api.dispose()
     return {
@@ -344,6 +367,8 @@ async def claim_equity_quota(
     # 让下面的 before/after 额度差兜底判定，避免依赖单次返回值。
     try:
         await trigger_equity_claim_via_api(cookie_string=cookie_string)
+    except QwenNotLoggedInError:
+        raise
     except (RuntimeError, OSError, ValueError) as e:
         logger.warning(f"[额度领取] trigger 调用异常 account_id={account_id}: {e}")
 

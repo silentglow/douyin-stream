@@ -61,6 +61,7 @@ export default function Settings() {
     qwenRemainingHoursById,
     isLoadingQwenStatus,
     qwenStatusError,
+    loadQwenStatus,
     schedules,
     isLoadingSchedules,
     newCronExpr,
@@ -113,7 +114,8 @@ export default function Settings() {
 
   const qwenReady = settings?.status_summary?.qwen_ready ?? false;
   const douyinReady = settings?.status_summary?.douyin_ready ?? false;
-  const bilibiliReady = (settings?.status_summary?.bilibili_accounts_count ?? 0) > 0;
+  const bilibiliReady = settings?.status_summary?.bilibili_ready ?? false;
+  const youtubeReady = settings?.status_summary?.youtube_ready ?? false;
 
   return (
     <div className="h-full overflow-y-auto page-enter">
@@ -148,7 +150,7 @@ export default function Settings() {
           bilibiliInputCheck={bilibiliInputCheck} isCheckingBilibiliInput={isCheckingBilibiliInput}
           handleCheckBilibiliCookie={handleCheckBilibiliCookie} handleCheckBilibiliInput={handleCheckBilibiliInput}
           editingRemarkYoutube={editingRemarkYoutube} setEditingRemarkYoutube={setEditingRemarkYoutube}
-          youtubeReady={(settings?.status_summary?.youtube_accounts_count ?? 0) > 0}
+          youtubeReady={youtubeReady}
           youtubeCookie={youtubeCookie} setYoutubeCookie={setYoutubeCookie}
           youtubeRemark={youtubeRemark} setYoutubeRemark={setYoutubeRemark}
           isAddingYoutube={isAddingYoutube}
@@ -161,7 +163,7 @@ export default function Settings() {
           editingRemarkQwen={editingRemarkQwen} setEditingRemarkQwen={setEditingRemarkQwen}
           editInputRef={editInputRef} handleSaveRemark={handleSaveRemark}
           isLoadingQwenStatus={isLoadingQwenStatus} qwenStatusError={qwenStatusError}
-          loadQwenStatus={refreshSettings} handleClaimQuota={handleClaimQuota}
+          loadQwenStatus={loadQwenStatus} handleClaimQuota={handleClaimQuota}
           isClaimingQuota={isClaimingQuota} isDeleting={isDeleting}
         />
 

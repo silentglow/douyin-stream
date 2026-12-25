@@ -172,12 +172,14 @@ export function AccountExpandable({
                   <div className="text-xs text-fg-muted font-mono mt-0.5">
                     {account.id.slice(0, 12)}...
                     {showQuota ? (
-                      <span className="ml-2 text-accent">
-                        {isLoadingQwenStatus
-                          ? '加载中...'
-                          : qwenStatusError
-                            ? '获取失败'
-                            : `${qwenRemainingHoursById[account.id] ?? '--'}h`}
+                      <span className={cn('ml-2', account.status === 'active' ? 'text-accent' : 'text-fg-muted')}>
+                        {account.status !== 'active'
+                          ? '--'
+                          : isLoadingQwenStatus
+                            ? '加载中...'
+                            : qwenStatusError
+                              ? '获取失败'
+                              : `${qwenRemainingHoursById[account.id] ?? '--'}h`}
                       </span>
                     ) : (
                       <span className="ml-2 text-fg-muted">[无额度]</span>
@@ -196,10 +198,20 @@ export function AccountExpandable({
                       title={cookieCheck.byId[account.id].message}
                       className={cn(
                         "text-[11px] font-semibold px-2 py-0.5 rounded-full",
-                        cookieCheck.byId[account.id].valid ? 'bg-ok/10 text-ok' : 'bg-err/10 text-err'
+                        cookieCheck.byId[account.id].valid
+                          ? 'bg-ok/10 text-ok'
+                          : cookieCheck.byId[account.id].status === 'blocked'
+                            ? 'bg-warn/10 text-warn'
+                            : 'bg-err/10 text-err'
                       )}
                     >
-                      {cookieCheck.byId[account.id].valid ? '有效' : '失效'}
+                      {cookieCheck.byId[account.id].valid
+                        ? '有效'
+                        : cookieCheck.byId[account.id].status === 'blocked'
+                          ? '风控'
+                          : cookieCheck.byId[account.id].status === 'error'
+                            ? '异常'
+                            : '失效'}
                     </span>
                   )}
                   {onUpdateCookie && accountType === 'qwen' && (
