@@ -49,6 +49,9 @@ export const createTaskSlice: StateCreator<StoreState, [], [], TaskSlice> = (set
         const filteredUpdate = Object.fromEntries(
           Object.entries(taskUpdate).filter(([, v]) => v !== undefined),
         );
+        if (filteredUpdate.task_type === 'unknown' || filteredUpdate.task_type === '') {
+          delete filteredUpdate.task_type;
+        }
         updatedTasks[existingTaskIndex] = { ...updatedTasks[existingTaskIndex], ...filteredUpdate };
         // 将 WS 推送的 _msg / _pp / _subtasks 合并到 payload JSON 中
         const wsData = taskUpdate as Record<string, unknown>;
@@ -79,7 +82,7 @@ export const createTaskSlice: StateCreator<StoreState, [], [], TaskSlice> = (set
         const msg = (taskUpdate as { msg?: unknown }).msg;
         const newTask = {
           task_id: taskUpdate.task_id,
-          task_type: taskUpdate.task_type || 'pipeline',
+          task_type: taskUpdate.task_type && taskUpdate.task_type !== 'unknown' ? taskUpdate.task_type : 'pipeline',
           status: taskUpdate.status || 'RUNNING',
           progress: taskUpdate.progress || 0,
           payload: taskUpdate.payload || JSON.stringify({ msg: typeof msg === 'string' ? msg : '' }),
@@ -96,9 +99,12 @@ export const createTaskSlice: StateCreator<StoreState, [], [], TaskSlice> = (set
         'pipeline',
         'download',
         'batch_pipeline',
+        'creator_sync',
         'creator_sync_incremental',
+        'creator_sync_missing',
         'creator_sync_full',
         'full_sync_incremental',
+        'full_sync_missing',
         'full_sync_full',
       ];
       const shouldResetCreators = isCompleted && completedType ? creatorRelatedTypes.includes(completedType) : false;
@@ -182,10 +188,17 @@ export const createTaskSlice: StateCreator<StoreState, [], [], TaskSlice> = (set
             // REST 返回的任务：优先用 WS 的实时进度
             const merged = history.map((t) => {
               const wsTask = state.tasks.find((s) => s.task_id === t.task_id);
-              if (wsTask && wsTask.update_time && t.update_time) {
-                return new Date(wsTask.update_time) > new Date(t.update_time) ? wsTask : t;
+              if (!wsTask) return t;
+              const wsTs = wsTask.update_time ? new Date(wsTask.update_time).getTime() : NaN;
+              const restTs = t.update_time ? new Date(t.update_time).getTime() : NaN;
+              const wsValid = Number.isFinite(wsTs);
+              const restValid = Number.isFinite(restTs);
+              if (wsValid && restValid) {
+                return wsTs > restTs ? wsTask : t;
               }
-              return wsTask && wsTask.progress > t.progress ? wsTask : t;
+              if (wsValid) return wsTask;
+              if (restValid) return t;
+              return wsTask.progress > t.progress ? wsTask : t;
             });
             return { tasks: [...merged, ...wsOnlyTasks] };
           });

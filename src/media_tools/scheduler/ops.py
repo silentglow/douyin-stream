@@ -139,6 +139,28 @@ def cleanup_stale_tasks(
         conn.row_factory = old_factory
 
 
+def _resolve_broadcast_task_type(db_task_type: object, fallback: str) -> str:
+    stored = db_task_type.strip() if isinstance(db_task_type, str) else ""
+    if stored and stored != "unknown":
+        return stored
+    if fallback and fallback != "unknown":
+        return fallback
+    return stored or "pipeline"
+
+
+def _extract_merged_pipeline_progress(payload_str: str | None) -> dict | None:
+    if not payload_str:
+        return None
+    try:
+        parsed = json.loads(payload_str)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    pp = parsed.get("pipeline_progress")
+    return dict(pp) if isinstance(pp, dict) and pp else None
+
+
 async def notify_task_update(
     task_id: str,
     progress: float,
@@ -149,6 +171,8 @@ async def notify_task_update(
     subtasks: list | None = None,
     stage: str = "",
     pipeline_progress: dict | None = None,
+    update_time: str | None = None,
+    error_msg: str | None = None,
 ):
     payload = {
         "task_id": task_id,
@@ -156,16 +180,19 @@ async def notify_task_update(
         "msg": msg,
         "status": status,
         "task_type": task_type,
-        "update_time": datetime.now().isoformat(),
+        "update_time": update_time or datetime.now().isoformat(),
     }
-    if stage:
-        payload["stage"] = stage
+    if error_msg:
+        payload["error_msg"] = error_msg
     if result_summary:
         payload["result_summary"] = result_summary
     if subtasks:
-        payload["subtasks"] = subtasks[-20:]
-    if pipeline_progress:
-        payload["pipeline_progress"] = pipeline_progress
+        payload["subtasks"] = subtasks[-100:]
+    merged_pp = dict(pipeline_progress) if pipeline_progress else {}
+    if stage and "stage" not in merged_pp:
+        merged_pp["stage"] = stage
+    if merged_pp:
+        payload["pipeline_progress"] = merged_pp
     await manager.broadcast({"type": "task_update", "payload": payload})
 
 
@@ -185,16 +212,20 @@ async def update_task_progress(
     if is_task_deleted(task_id):
         return
     updated = False
+    db_task_type = task_type
+    merged_pp: dict | None = None
     try:
         now = datetime.now().isoformat()
         with get_db_connection() as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
-                "SELECT status FROM task_queue WHERE task_id = ?",
+                "SELECT status, task_type FROM task_queue WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             if row and row["status"] in ("COMPLETED", "FAILED", "CANCELLED", "PAUSED"):
                 return
+            if row is not None:
+                db_task_type = _resolve_broadcast_task_type(row["task_type"], task_type)
 
             payload_str = _merge_payload_from_db(conn, task_id, msg, result_summary, subtasks)
             if stage or pipeline_progress:
@@ -212,6 +243,7 @@ async def update_task_progress(
                         pp.update(pipeline_progress)
                     parsed["pipeline_progress"] = pp
                     payload_str = json.dumps(parsed, ensure_ascii=False)
+            merged_pp = _extract_merged_pipeline_progress(payload_str)
             if row is None:
                 # 用 OR IGNORE 避免与并发 INSERT 撞主键，再走 UPDATE 路径补齐进度
                 conn.execute(
@@ -241,7 +273,15 @@ async def update_task_progress(
     if not updated:
         return
     await notify_task_update(
-        task_id, progress, msg, "RUNNING", task_type, result_summary, subtasks, stage, pipeline_progress
+        task_id,
+        progress,
+        msg,
+        "RUNNING",
+        db_task_type,
+        result_summary,
+        subtasks,
+        pipeline_progress=merged_pp,
+        update_time=now,
     )
 
 
@@ -250,16 +290,18 @@ async def _mark_task_paused(task_id: str, task_type: str) -> bool:
     msg = "任务已暂停"
     updated = False
     progress = 0.0
+    db_task_type = task_type
     try:
         with get_db_connection() as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
-                "SELECT progress FROM task_queue WHERE task_id = ?",
+                "SELECT progress, task_type FROM task_queue WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             if row is None:
                 return False
             progress = float(row["progress"] or 0.0)
+            db_task_type = _resolve_broadcast_task_type(row["task_type"], task_type)
             payload_str = _merge_payload_from_db(conn, task_id, msg)
             cursor = conn.execute(
                 """UPDATE task_queue
@@ -272,21 +314,32 @@ async def _mark_task_paused(task_id: str, task_type: str) -> bool:
         logger.error(f"Failed to mark task {task_id} as paused: {e}")
         return False
     if updated:
-        await notify_task_update(task_id, progress, msg, "PAUSED", task_type)
+        await notify_task_update(task_id, progress, msg, "PAUSED", db_task_type)
     return updated
 
 
 async def _mark_task_cancelled(task_id: str, task_type: str) -> None:
     msg = "任务已取消"
     updated = False
+    progress = 0.0
+    db_task_type = task_type
+    now = datetime.now().isoformat()
     try:
         with get_db_connection() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT progress, task_type FROM task_queue WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is not None:
+                progress = float(row["progress"] or 0.0)
+                db_task_type = _resolve_broadcast_task_type(row["task_type"], task_type)
             payload_str = _merge_payload_from_db(conn, task_id, msg)
             cursor = conn.execute(
                 """UPDATE task_queue
-                   SET status='CANCELLED', payload=?, update_time=CURRENT_TIMESTAMP
+                   SET status='CANCELLED', payload=?, update_time=?
                    WHERE task_id=? AND status IN ('PENDING', 'RUNNING', 'PAUSED')""",
-                (payload_str, task_id),
+                (payload_str, now, task_id),
             )
             updated = cursor.rowcount > 0
     except (sqlite3.Error, OSError, RuntimeError) as e:
@@ -294,7 +347,15 @@ async def _mark_task_cancelled(task_id: str, task_type: str) -> None:
         return
     # 仅在 DB 状态真正变更时广播，避免向已是终态的任务发送过期通知导致前端状态闪烁
     if updated:
-        await notify_task_update(task_id, 0.0, msg, "CANCELLED", task_type)
+        await notify_task_update(
+            task_id,
+            progress,
+            msg,
+            "CANCELLED",
+            db_task_type,
+            update_time=now,
+            pipeline_progress=_extract_merged_pipeline_progress(payload_str),
+        )
 
 
 async def _complete_task(
@@ -308,16 +369,19 @@ async def _complete_task(
 ) -> None:
     pipeline_progress: dict | None = None
     progress_for_notify: float = 0.0
+    db_task_type = task_type
     updated = False
     try:
         now = datetime.now().isoformat()
         with get_db_connection() as conn:
             conn.row_factory = sqlite3.Row
             existing = conn.execute(
-                "SELECT progress FROM task_queue WHERE task_id = ?",
+                "SELECT progress, task_type FROM task_queue WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             existing_progress = float(existing["progress"]) if existing and existing["progress"] is not None else 0.0
+            if existing is not None:
+                db_task_type = _resolve_broadcast_task_type(existing["task_type"], task_type)
             payload_str = _merge_payload_from_db(conn, task_id, msg, result_summary, subtasks)
             try:
                 parsed = json.loads(payload_str) if payload_str else {}
@@ -351,10 +415,12 @@ async def _complete_task(
         progress_for_notify,
         msg,
         status,
-        task_type,
+        db_task_type,
         result_summary,
         subtasks,
         pipeline_progress=pipeline_progress,
+        update_time=now,
+        error_msg=error_msg,
     )
     if status == "FAILED":
         # PARTIAL_FAILED 不自动重试整任务（避免重跑已成功子任务）；
@@ -364,12 +430,25 @@ async def _complete_task(
 
 async def _fail_task(task_id: str, task_type: str, error: str) -> None:
     updated = False
+    progress = 0.0
+    db_task_type = task_type
+    now = datetime.now().isoformat()
+    payload_str: str | None = None
     try:
         with get_db_connection() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT progress, task_type FROM task_queue WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is not None:
+                progress = float(row["progress"] or 0.0)
+                db_task_type = _resolve_broadcast_task_type(row["task_type"], task_type)
+            payload_str = _merge_payload_from_db(conn, task_id, str(error))
             cursor = conn.execute(
-                """UPDATE task_queue SET status='FAILED', error_msg=?, update_time=?
+                """UPDATE task_queue SET status='FAILED', error_msg=?, payload=?, update_time=?
                    WHERE task_id=? AND status NOT IN ('COMPLETED', 'CANCELLED', 'PARTIAL_FAILED', 'PAUSED')""",
-                (str(error), datetime.now().isoformat(), task_id),
+                (str(error), payload_str, now, task_id),
             )
             updated = cursor.rowcount > 0
     except (sqlite3.Error, OSError) as e:
@@ -377,5 +456,14 @@ async def _fail_task(task_id: str, task_type: str, error: str) -> None:
         return
     if not updated:
         return
-    await notify_task_update(task_id, 0.0, str(error), "FAILED", task_type)
+    await notify_task_update(
+        task_id,
+        progress,
+        str(error),
+        "FAILED",
+        db_task_type,
+        update_time=now,
+        error_msg=str(error),
+        pipeline_progress=_extract_merged_pipeline_progress(payload_str),
+    )
     schedule_auto_retry(task_id)

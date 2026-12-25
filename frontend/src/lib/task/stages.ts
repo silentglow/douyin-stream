@@ -64,6 +64,49 @@ const STAGE_CONFIG: Record<TaskStage, StageInfo> = {
   },
 };
 
+const EXTRA_STAGE_CONFIG: Record<string, StageInfo> = {
+  cleanup: {
+    label: '清理中',
+    icon: '🧹',
+    color: 'primary',
+    description: '正在清理源文件与临时文件'
+  },
+  upload: {
+    label: '上传中',
+    icon: '📤',
+    color: 'primary',
+    description: '正在上传音视频文件'
+  },
+  uploading: {
+    label: '上传中',
+    icon: '📤',
+    color: 'primary',
+    description: '正在上传音视频文件'
+  },
+};
+
+// 后端不同阶段上报的英文别名，统一映射到 TaskStage（不改 DB 原始字符串）。
+const STAGE_ALIASES: Record<string, TaskStage> = {
+  download: 'downloading',
+  transcribe: 'transcribing',
+  export: 'exporting',
+  done: 'completed',
+  success: 'completed',
+  error: 'failed',
+  canceled: 'cancelled',
+  scanning: 'fetching',
+  listing: 'fetching',
+  queued: 'created',
+};
+
+function normalizeStage(stage: TaskStage | string): string {
+  const raw = String(stage || '').trim();
+  if (STAGE_CONFIG[raw as TaskStage]) return raw;
+  if (EXTRA_STAGE_CONFIG[raw]) return raw;
+  const alias = STAGE_ALIASES[raw];
+  return alias || raw;
+}
+
 export const STAGE_ORDER: TaskStage[] = [
   'created',
   'fetching',
@@ -74,17 +117,24 @@ export const STAGE_ORDER: TaskStage[] = [
   'completed',
 ];
 
-export function getStageInfo(stage: TaskStage): StageInfo {
-  return STAGE_CONFIG[stage] || {
-    label: stage,
-    icon: '❓',
+export function getStageInfo(stage: TaskStage | string): StageInfo {
+  const normalized = normalizeStage(stage);
+  if (STAGE_CONFIG[normalized as TaskStage]) {
+    return STAGE_CONFIG[normalized as TaskStage];
+  }
+  if (EXTRA_STAGE_CONFIG[normalized]) {
+    return EXTRA_STAGE_CONFIG[normalized];
+  }
+  return {
+    label: stage ? String(stage) : '处理中',
+    icon: '⏳',
     color: 'muted',
     description: ''
   };
 }
 
-export function getStageProgress(currentStage: TaskStage): { current: number; total: number } {
-  const index = STAGE_ORDER.indexOf(currentStage);
+export function getStageProgress(currentStage: TaskStage | string): { current: number; total: number } {
+  const index = STAGE_ORDER.indexOf(normalizeStage(currentStage) as TaskStage);
   return {
     current: index >= 0 ? index + 1 : STAGE_ORDER.length,
     total: STAGE_ORDER.length,

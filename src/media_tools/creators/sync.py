@@ -198,6 +198,7 @@ class CreatorSyncWorker(BaseWorker):
     def __init__(self) -> None:
         super().__init__()
         self._mode = "incremental"
+        self._last_progress = 0.0
 
     def _get_task_context_kwargs(self, **run_kwargs: Any) -> dict[str, Any]:
         return {"creator_uid": run_kwargs.get("uid", "")}
@@ -213,6 +214,8 @@ class CreatorSyncWorker(BaseWorker):
         subtasks: list | None = None,
     ) -> None:
         """覆盖基类方法，支持 result_summary/subtasks 透传（与 transcribe_files 兼容）。"""
+        progress = max(self._last_progress, float(progress))
+        self._last_progress = progress
         await update_task_progress(
             self._task_id,
             progress,
@@ -234,6 +237,7 @@ class CreatorSyncWorker(BaseWorker):
         original_params: dict | None = None,
     ) -> None:
         self._mode = mode
+        self._last_progress = 0.0
 
         # 查询创作者信息
         with get_db_connection() as conn:
@@ -334,18 +338,17 @@ class CreatorSyncWorker(BaseWorker):
             display_name, total_downloaded, transcribe_stats, reconcile_total, reconcile_missing, mode
         )
 
-        # 更新 last_fetch_time
-        with get_db_connection() as conn:
-            conn.execute(
-                "UPDATE creators SET last_fetch_time = CURRENT_TIMESTAMP WHERE uid = ?",
-                (uid,),
-            )
-            conn.commit()
-
-        # 三态决策
+        # 三态决策（仅在下载与对账无缺失且无转写失败时推进增量水位 last_fetch_time）
         rs_success = int(result_summary.get("success") or 0)
         rs_failed = int(result_summary.get("failed") or 0)
         if rs_failed == 0:
+            if last_result.get("success") is not False:
+                with get_db_connection() as conn:
+                    conn.execute(
+                        "UPDATE creators SET last_fetch_time = CURRENT_TIMESTAMP WHERE uid = ?",
+                        (uid,),
+                    )
+                    conn.commit()
             await self.finalize_success(msg, result_summary=result_summary, subtasks=all_subtasks or None)
         elif rs_success > 0:
             error_msg = None
@@ -583,18 +586,14 @@ class CreatorSyncWorker(BaseWorker):
     async def _poll_download(self, task_id: str) -> None:
         """轮询共享下载进度表并上报任务进度（抖音/B站/YouTube 通用）。"""
         while True:
-            await asyncio.sleep(5)
+            await asyncio.sleep(2)
             info = get_download_progress(task_id)
             if not info:
                 continue
             d = info.get("download_progress", {}).get("downloaded", 0)
             s = info.get("download_progress", {}).get("skipped", 0)
-            errors = info.get("errors", [])
-            subtasks = [
-                {"title": d_.get("title", "未知")[:60], "status": d_.get("status", "unknown")} for d_ in errors[-50:]
-            ]
             dl_info = info.get("download_progress") or {}
-            total = dl_info.get("total", 0)
+            total = dl_info.get("total", 0) or 0
             current_video = dl_info.get("current_video", "")
             current_index = dl_info.get("current_index", 0)
             current_pct = min(max(float(dl_info.get("current_video_progress") or 0.0), 0.0), 100.0)
@@ -604,11 +603,12 @@ class CreatorSyncWorker(BaseWorker):
                 fraction = (current_index - 1 + partial) / total if current_index > 0 else (d + partial) / total
                 progress = 0.1 + 0.6 * min(fraction, 1.0)
             else:
-                progress = 0.1
+                progress = min(0.65, 0.1 + (d + s) * 0.05)
             if current_video:
-                message = f"正在下载 ({current_index}/{total}): {current_video}"
                 if total > 0:
-                    message += f" {current_pct:.0f}%"
+                    message = f"正在下载 ({current_index}/{total}): {current_video} {current_pct:.0f}%"
+                else:
+                    message = f"正在下载: {current_video} {current_pct:.0f}%"
             else:
                 message = f"已下载 {d} 个，跳过 {s} 个"
             await self.report_progress(
@@ -622,9 +622,9 @@ class CreatorSyncWorker(BaseWorker):
                         "current_title": current_video,
                         "current_index": current_index,
                         "current_progress": current_pct,
+                        "current_video_progress": current_pct,
                     },
                 },
-                subtasks=subtasks,
             )
 
     # ------------------------------------------------------------------

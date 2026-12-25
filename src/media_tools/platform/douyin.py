@@ -982,10 +982,6 @@ async def _download_with_stats(
     # 处理直接在下载目录或子目录下的文件（兼容不同 F2 版本的下载路径）
     folder_name = _rename_videos_in_downloads(nickname, uid, downloads_path) or folder_name
 
-    # 更新 last_fetch_time
-    if folder_name:
-        _update_last_fetch_time(uid, nickname or folder_name)
-
     # 更新状态为同步资产库
     if task_id:
         update_stage(task_id, Stage.TRANSCRIBING)
@@ -1025,6 +1021,10 @@ async def _download_with_stats(
             add_download_error(task_id, url, silent_fail_error)
 
     final_error = fetch_error or incomplete_fetch_error or silent_fail_error
+
+    # 仅在列表抓取完整且无下载/落盘错误时推进水位，避免漏抓后增量区间永久跳过
+    if folder_name and not final_error:
+        _update_last_fetch_time(uid, nickname or folder_name)
     if final_error and await _confirm_and_mark_douyin_expired(str(kwargs.get("cookie") or ""), cookie_account_id):
         final_error = f"{final_error}（抖音 Cookie 已确认过期并已标记为过期，请在设置中更新）"
     if task_id:

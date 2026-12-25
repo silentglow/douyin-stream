@@ -62,9 +62,12 @@ function getTaskTitle(task: Task): string {
   if (p && typeof p.uid === 'string') return `同步创作者: ${String(p.uid).slice(0, 8)}`;
 
   switch (task.task_type) {
+    case 'creator_sync':
     case 'creator_sync_full':
     case 'creator_sync_incremental':
       return '同步创作者内容';
+    case 'creator_sync_missing':
+      return '补下创作者缺失';
     case 'pipeline':
       return '下载 + 转写';
     case 'local_transcribe':

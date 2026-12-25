@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 from typing import Any
@@ -78,6 +79,19 @@ class PipelineWorker(BaseWorker):
 
         _patch_payload_with_results(task_id, total, export_file)
         result_summary = _build_pipeline_result_summary(result)
+
+        if result.get("cancelled"):
+            raise asyncio.CancelledError
+
+        dl_error = result.get("error")
+        if dl_error:
+            await self.finalize_failure(
+                f"下载失败: {dl_error}",
+                error_msg=str(dl_error),
+                result_summary=result_summary,
+                subtasks=subtasks or None,
+            )
+            return
 
         if s_count == 0 and f_count == 0:
             msg = "未找到新视频或链接无效"

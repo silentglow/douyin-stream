@@ -21,9 +21,18 @@ class DownloadWorker(BaseWorker):
             update_progress_fn=self._progress_fn,
             task_id=task_id,
         )
-        await self.finalize_success(
-            f"下载完成：成功 {result.get('success_count', 0)} 个，失败 {result.get('failed_count', 0)} 个"
-        )
+        s_count = int(result.get("success_count", 0) or 0)
+        f_count = int(result.get("failed_count", 0) or 0)
+        total = int(result.get("total", s_count + f_count) or (s_count + f_count))
+        subtasks = result.get("subtasks") or None
+        result_summary = {"success": s_count, "failed": f_count, "skipped": 0, "total": total}
+        msg = f"下载完成：成功 {s_count} 个，失败 {f_count} 个"
+        if f_count == 0:
+            await self.finalize_success(msg, result_summary=result_summary, subtasks=subtasks)
+        elif s_count > 0:
+            await self.finalize_partial(msg, error_msg=f"下载失败 {f_count} 个视频", result_summary=result_summary, subtasks=subtasks)
+        else:
+            await self.finalize_failure(msg, error_msg=f"下载失败 {f_count} 个视频", result_summary=result_summary, subtasks=subtasks)
 
-    async def _progress_fn(self, p: float, m: str, stage: str = "") -> None:
-        await self.report_progress(p, m, stage=stage)
+    async def _progress_fn(self, p: float, m: str, stage: str = "", pipeline_progress: dict | None = None) -> None:
+        await self.report_progress(p, m, stage=stage, pipeline_progress=pipeline_progress)

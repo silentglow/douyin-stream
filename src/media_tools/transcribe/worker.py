@@ -257,7 +257,7 @@ async def run_local_transcribe(
         0.98,
         f"转写完成，正在汇总 {total} 个结果...",
         stage="transcribe",
-        pipeline_progress={"transcribe": {"done": total, "total": total}},
+        pipeline_progress={"transcribe": {"done": report.success, "total": total}},
     )
 
     return {
@@ -613,7 +613,7 @@ async def run_pipeline_for_user(
             )
     except TimeoutError:
         logger.error(f"下载超时 (task_id={task_id}): {url}")
-        await call_progress(update_progress_fn, 1.0, "下载超时，请检查网络或链接是否可用", stage="failed")
+        await call_progress(update_progress_fn, 0.1, "下载超时，请检查网络或链接是否可用", stage="failed")
         return {"success_count": 0, "failed_count": 0, "error": "下载超时"}
     except asyncio.CancelledError:
         logger.info(f"下载任务被取消 (task_id={task_id})")
@@ -623,13 +623,21 @@ async def run_pipeline_for_user(
     if (hasattr(dl_result, "raw") and isinstance(dl_result.raw, dict) and dl_result.raw.get("cancelled")) or (
         isinstance(dl_result, dict) and dl_result.get("cancelled")
     ):
-        await call_progress(update_progress_fn, 1.0, "任务已取消", stage="failed")
+        await call_progress(update_progress_fn, 0.1, "任务已取消", stage="failed")
         return {"success_count": 0, "failed_count": 0, "cancelled": True}
 
+    dl_error = ""
     if hasattr(dl_result, "new_files"):
         new_files = list(dl_result.new_files) if dl_result.new_files else []
+        if not getattr(dl_result, "success", True) or getattr(dl_result, "error", ""):
+            dl_error = getattr(dl_result, "error", "") or "下载失败"
     elif isinstance(dl_result, dict):
-        new_files = dl_result.get("new_files", [])
+        new_files = dl_result.get("new_files") or []
+        if dl_result.get("success") is False or dl_result.get("error"):
+            dl_error = str(dl_result.get("error") or "下载失败")
+    elif dl_result is False:
+        new_files = []
+        dl_error = "下载失败"
     else:
         new_files = []
 
@@ -638,6 +646,9 @@ async def run_pipeline_for_user(
         new_files = _find_existing_videos_for_pipeline(url, platform)
 
     if not new_files:
+        if dl_error:
+            await call_progress(update_progress_fn, 0.1, f"下载失败: {dl_error}", stage="failed")
+            return {"success_count": 0, "failed_count": 0, "error": dl_error}
         await call_progress(update_progress_fn, 1.0, "没有下载到新视频", stage="done")
         return {"success_count": 0, "failed_count": 0}
 
@@ -768,9 +779,16 @@ async def run_download_only(video_urls: list[str], update_progress_fn, task_id: 
 
     success_count = 0
     failed_count = 0
+    subtasks: list[dict] = []
 
     for i, url in enumerate(video_urls):
-        await call_progress(update_progress_fn, i / total, f"正在下载 ({i + 1}/{total})", stage="download")
+        await call_progress(
+            update_progress_fn,
+            i / total,
+            f"正在下载 ({i + 1}/{total})",
+            stage="download",
+            pipeline_progress={"download": {"done": i, "total": total}},
+        )
         try:
             result = await asyncio.wait_for(
                 asyncio.to_thread(download_router, url, 1, True, True, task_id),
@@ -783,20 +801,28 @@ async def run_download_only(video_urls: list[str], update_progress_fn, task_id: 
                 and result.get("success")
             ):
                 success_count += 1
+                subtasks.append({"title": url, "status": "completed"})
             else:
                 failed_count += 1
+                if isinstance(result, DownloadResult):
+                    err_text = result.error or "下载失败"
+                elif isinstance(result, dict):
+                    err_text = str(result.get("error") or "下载失败")
+                else:
+                    err_text = "下载失败"
+                subtasks.append({"title": url, "status": "failed", "error": err_text})
         except TimeoutError:
             logger.error(f"下载超时 {url}")
             failed_count += 1
+            subtasks.append({"title": url, "status": "failed", "error": "下载超时"})
         except (OSError, RuntimeError, ValueError) as exc:
             logger.error(f"下载失败 {url}: {exc}")
             failed_count += 1
+            subtasks.append({"title": url, "status": "failed", "error": str(exc)})
 
-    # 下载循环结束，报告最终进度，确保前端和状态机能看到完成状态
-    await call_progress(
-        update_progress_fn,
-        1.0,
-        f"全部下载完成！共 {success_count} 个视频",
-        stage="done",
-    )
-    return {"success_count": success_count, "failed_count": failed_count}
+    return {
+        "success_count": success_count,
+        "failed_count": failed_count,
+        "total": total,
+        "subtasks": subtasks,
+    }

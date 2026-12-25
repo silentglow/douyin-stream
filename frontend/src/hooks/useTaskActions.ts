@@ -107,10 +107,21 @@ export function useTaskActions() {
         }
       }
 
-      if ((task.task_type === 'creator_sync_incremental' || task.task_type === 'creator_sync_full') && payload) {
+      if (
+        (task.task_type === 'creator_sync' ||
+          task.task_type === 'creator_sync_incremental' ||
+          task.task_type === 'creator_sync_missing' ||
+          task.task_type === 'creator_sync_full') &&
+        payload
+      ) {
         const uid = payload.uid;
         if (typeof uid === 'string') {
-          const mode = task.task_type === 'creator_sync_full' ? 'full' : 'incremental';
+          const mode =
+            task.task_type === 'creator_sync_full'
+              ? 'full'
+              : task.task_type === 'creator_sync_missing'
+                ? 'missing'
+                : 'incremental';
           await triggerCreatorDownload(uid, mode);
           toast.success('已重新提交创作者同步任务');
           return;

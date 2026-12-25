@@ -5,7 +5,136 @@ import type { StoreState } from '../useStore';
 
 const WS_BASE_DELAY = 1000;
 const WS_MAX_DELAY = 30_000;
-const WS_MAX_RETRIES = 20;
+const WS_POLL_INTERVAL = 15_000;
+
+export type ParsedTaskWsMessage =
+  | { kind: 'ignore' }
+  | { kind: 'ping' }
+  | { kind: 'priority'; taskId: string; priority: number }
+  | { kind: 'task_update'; update: Partial<Task> & { task_id: string } };
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function peekTaskId(data: Record<string, unknown>): string {
+  const body = data.type === 'task_update' && isPlainObject(data.payload) ? data.payload : data;
+  return typeof body.task_id === 'string' ? body.task_id : '';
+}
+
+/**
+ * 解析后端 WebSocket 消息为 store 可消费的指令。
+ * 兼容 `{type:"task_update", payload:{...}}` 信封与旧扁平结构，忽略 ping 外的脏数据。
+ */
+export function parseTaskWsMessage(raw: string, existingTask?: Task): ParsedTaskWsMessage {
+  if (!raw) return { kind: 'ignore' };
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return { kind: 'ignore' };
+  }
+  if (!isPlainObject(data)) return { kind: 'ignore' };
+
+  if (data.type === 'ping') {
+    return { kind: 'ping' };
+  }
+
+  if (data.type === 'task_priority_change') {
+    const body = isPlainObject(data.payload) ? data.payload : data;
+    const taskId = typeof body.task_id === 'string' ? body.task_id : '';
+    const priority = typeof body.priority === 'number' && Number.isFinite(body.priority) ? body.priority : null;
+    if (!taskId || priority === null) return { kind: 'ignore' };
+    return { kind: 'priority', taskId, priority };
+  }
+
+  const body = data.type === 'task_update' && isPlainObject(data.payload) ? data.payload : data;
+  const taskId = typeof body.task_id === 'string' ? body.task_id : '';
+  if (!taskId) return { kind: 'ignore' };
+
+  const update: Partial<Task> & { task_id: string } = {
+    task_id: taskId,
+    update_time: typeof body.update_time === 'string' && body.update_time ? body.update_time : new Date().toISOString(),
+  };
+  if (typeof body.progress === 'number' && Number.isFinite(body.progress)) {
+    update.progress = body.progress;
+  }
+  if (typeof body.status === 'string' && body.status) {
+    update.status = body.status;
+  }
+  if (typeof body.task_type === 'string' && body.task_type && body.task_type !== 'unknown') {
+    update.task_type = body.task_type;
+  }
+  if (typeof body.priority === 'number' && Number.isFinite(body.priority)) {
+    update.priority = body.priority;
+  }
+
+  const msg = typeof body.msg === 'string' ? body.msg : '';
+  const hasPipelineProgress = isPlainObject(body.pipeline_progress);
+  const hasStage = typeof body.stage === 'string' && body.stage.length > 0;
+  const hasResultSummary = isPlainObject(body.result_summary) && Object.keys(body.result_summary).length > 0;
+
+  if ('msg' in body || hasPipelineProgress || hasStage || hasResultSummary || Array.isArray(body.subtasks)) {
+    let payload: Record<string, unknown> = {};
+    if (existingTask?.payload) {
+      try {
+        const parsed: unknown = JSON.parse(existingTask.payload);
+        if (isPlainObject(parsed)) {
+          payload = parsed;
+        }
+      } catch {
+        payload = {};
+      }
+    }
+    if (msg) payload.msg = msg;
+    // 仅非空 subtasks 覆盖，避免空数组或占位列表抹掉真实子任务
+    if (Array.isArray(body.subtasks) && body.subtasks.length > 0) {
+      payload.subtasks = body.subtasks;
+    }
+    if (hasResultSummary) {
+      payload.result_summary = body.result_summary;
+    }
+    // pipeline_progress 以后端广播的合并完整对象为准（stage 放在 pipeline_progress.stage）
+    if (hasPipelineProgress) {
+      payload.pipeline_progress = { ...(body.pipeline_progress as Record<string, unknown>) };
+    } else if (hasStage) {
+      const base = isPlainObject(payload.pipeline_progress) ? payload.pipeline_progress : {};
+      payload.pipeline_progress = { ...base, stage: body.stage };
+    }
+    delete payload.stage;
+    update.payload = JSON.stringify(payload);
+  }
+
+  if (update.status === 'FAILED' || update.status === 'PARTIAL_FAILED') {
+    const errMsg = (typeof body.error_msg === 'string' && body.error_msg) || msg;
+    if (errMsg) {
+      update.error_msg = errMsg;
+    }
+  }
+
+  return { kind: 'task_update', update };
+}
+
+// 模块级兜底轮询 timer：不污染 store 类型，多个 connectWebSocket 调用共享同一个 timer。
+let wsFallbackPollTimer: ReturnType<typeof setInterval> | null = null;
+
+function startFallbackPolling(get: () => StoreState) {
+  if (wsFallbackPollTimer) return;
+  wsFallbackPollTimer = setInterval(() => {
+    const state = get();
+    const hasActiveTasks = state.tasks.some((t) => t.status === 'RUNNING' || t.status === 'PENDING');
+    if (!state.wsConnected || hasActiveTasks) {
+      void state.fetchInitialTasks();
+    }
+  }, WS_POLL_INTERVAL);
+}
+
+function stopFallbackPolling() {
+  if (wsFallbackPollTimer) {
+    clearInterval(wsFallbackPollTimer);
+    wsFallbackPollTimer = null;
+  }
+}
 
 export interface WsSlice {
   wsConnected: boolean;
@@ -27,6 +156,8 @@ export const createWsSlice: StateCreator<StoreState, [], [], WsSlice> = (set, ge
   _lastWsErrorLog: 0,
 
   connectWebSocket: () => {
+    startFallbackPolling(get);
+
     // 已有有效连接或正在连接：直接返回
     const { _wsInstance, wsConnected } = get();
     if (wsConnected || (_wsInstance && (_wsInstance.readyState === WebSocket.OPEN || _wsInstance.readyState === WebSocket.CONNECTING))) {
@@ -49,65 +180,36 @@ export const createWsSlice: StateCreator<StoreState, [], [], WsSlice> = (set, ge
     };
 
     ws.onmessage = (event) => {
+      const raw = typeof event.data === 'string' ? event.data : '';
+      let existingTask: Task | undefined;
       try {
-        const data = JSON.parse(event.data);
-        // 收到 ping 立即回 pong，让服务端能基于 _last_activity 判定连接存活
-        if (data.type === 'ping') {
-          if (ws.readyState === WebSocket.OPEN) {
-            try {
-              ws.send(JSON.stringify({ type: 'pong' }));
-            } catch {
-              // ignore: client send errors will surface via onclose
-            }
-          }
-          return;
+        const peek: unknown = JSON.parse(raw);
+        if (isPlainObject(peek)) {
+          const tid = peekTaskId(peek);
+          if (tid) existingTask = get().tasks.find((t) => t.task_id === tid);
         }
-        if (!data.task_id) return;
-        const update: Partial<Task> & { task_id: string } = {
-          task_id: data.task_id,
-          progress: data.progress,
-          status: data.status,
-          task_type: data.task_type,
-          update_time: data.update_time || new Date().toISOString(),
-        };
-        const msg = typeof data.msg === 'string' ? data.msg : '';
-        if ('msg' in data || data.subtasks || data.result_summary || data.stage || data.pipeline_progress) {
-          const existing = get().tasks.find((t) => t.task_id === data.task_id);
-          let payload: Record<string, unknown> = {};
-          if (existing?.payload) {
-            try {
-              const parsed = JSON.parse(existing.payload);
-              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                payload = parsed as Record<string, unknown>;
-              }
-            } catch {
-              payload = {};
-            }
-          }
-          if (msg) payload.msg = msg;
-          if (data.subtasks) payload.subtasks = data.subtasks;
-          if (data.result_summary) payload.result_summary = data.result_summary;
-          if (data.stage || (data.pipeline_progress && typeof data.pipeline_progress === 'object' && !Array.isArray(data.pipeline_progress))) {
-            const existingProgress = payload.pipeline_progress;
-            const base =
-              existingProgress && typeof existingProgress === 'object' && !Array.isArray(existingProgress)
-                ? (existingProgress as Record<string, unknown>)
-                : {};
-            const incoming = (data.pipeline_progress && typeof data.pipeline_progress === 'object' && !Array.isArray(data.pipeline_progress))
-              ? (data.pipeline_progress as Record<string, unknown>)
-              : {};
-            payload.pipeline_progress = { ...base, ...incoming, ...(data.stage ? { stage: data.stage } : {}) };
-            if (data.stage) payload.stage = data.stage;
-          }
-          update.payload = JSON.stringify(payload);
-        }
-        if ((data.status === 'FAILED' || data.status === 'PARTIAL_FAILED') && msg) {
-          update.error_msg = msg;
-        }
-        get().updateTask(update);
-      } catch (e) {
-        console.error('Failed to parse task WS message', e);
+      } catch {
+        // parseTaskWsMessage 会统一忽略脏数据
       }
+
+      const parsed = parseTaskWsMessage(raw, existingTask);
+      if (parsed.kind === 'ignore') return;
+      if (parsed.kind === 'ping') {
+        // 收到 ping 立即回 pong，让服务端能基于 _last_activity 判定连接存活
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'pong' }));
+          } catch {
+            // ignore: client send errors will surface via onclose
+          }
+        }
+        return;
+      }
+      if (parsed.kind === 'priority') {
+        get().updateTaskPriority(parsed.taskId, parsed.priority);
+        return;
+      }
+      get().updateTask(parsed.update);
     };
 
     ws.onclose = () => {
@@ -119,17 +221,14 @@ export const createWsSlice: StateCreator<StoreState, [], [], WsSlice> = (set, ge
         set({ _wsClosing: false });
         return;
       }
-      const retryCount = get()._wsRetryCount;
-      if (retryCount >= WS_MAX_RETRIES) {
-        console.warn('Task WebSocket max retries reached, giving up');
-        return;
-      }
       // 清理已有的重连 timer，避免多个 timer 累积
       const existingTimer = get()._wsRetryTimer;
       if (existingTimer) {
         clearTimeout(existingTimer);
       }
-      const delay = Math.min(WS_BASE_DELAY * Math.pow(2, retryCount), WS_MAX_DELAY);
+      const retryCount = get()._wsRetryCount;
+      // 无限重连，指数退避封顶 30s，避免长时间断网后永久失联
+      const delay = Math.min(WS_BASE_DELAY * Math.pow(2, Math.min(retryCount, 10)), WS_MAX_DELAY);
       console.warn(`Task WebSocket disconnected, reconnecting in ${delay}ms (attempt ${retryCount + 1})`);
       set({ _wsRetryCount: retryCount + 1 });
       const timer = setTimeout(() => {
@@ -148,6 +247,7 @@ export const createWsSlice: StateCreator<StoreState, [], [], WsSlice> = (set, ge
   },
 
   disconnectWebSocket: () => {
+    stopFallbackPolling();
     const { _wsInstance, _wsRetryTimer } = get();
     if (_wsRetryTimer) {
       clearTimeout(_wsRetryTimer);
