@@ -44,6 +44,16 @@ export const createTaskSlice: StateCreator<StoreState, [], [], TaskSlice> = (set
       let updatedTasks = [...state.tasks];
 
       if (existingTaskIndex >= 0) {
+        const existingRev = updatedTasks[existingTaskIndex].revision;
+        const incomingRev = taskUpdate.revision;
+        // 账本 revision 单调：旧帧 / 重复帧直接丢弃，保证幂等
+        if (
+          typeof existingRev === 'number' &&
+          typeof incomingRev === 'number' &&
+          incomingRev <= existingRev
+        ) {
+          return state;
+        }
         const oldStatus = updatedTasks[existingTaskIndex].status;
         // 过滤掉 undefined 值，防止覆盖已有数据
         const filteredUpdate = Object.fromEntries(
@@ -87,6 +97,8 @@ export const createTaskSlice: StateCreator<StoreState, [], [], TaskSlice> = (set
           progress: taskUpdate.progress || 0,
           payload: taskUpdate.payload || JSON.stringify({ msg: typeof msg === 'string' ? msg : '' }),
           error_msg: taskUpdate.error_msg,
+          ...(taskUpdate.update_time !== undefined ? { update_time: taskUpdate.update_time } : {}),
+          ...(taskUpdate.revision !== undefined ? { revision: taskUpdate.revision } : {}),
         } as Task;
         updatedTasks = [newTask, ...state.tasks];
         if (DONE_STATUSES.includes(newTask.status as (typeof DONE_STATUSES)[number])) {
@@ -143,6 +155,15 @@ export const createTaskSlice: StateCreator<StoreState, [], [], TaskSlice> = (set
       let updatedTasks = [...state.tasks];
 
       if (existingIndex >= 0) {
+        const existingRev = updatedTasks[existingIndex].revision;
+        const incomingRev = task.revision;
+        if (
+          typeof existingRev === 'number' &&
+          typeof incomingRev === 'number' &&
+          incomingRev <= existingRev
+        ) {
+          return state;
+        }
         updatedTasks[existingIndex] = task;
       } else {
         updatedTasks = [task, ...updatedTasks];
@@ -189,6 +210,15 @@ export const createTaskSlice: StateCreator<StoreState, [], [], TaskSlice> = (set
             const merged = history.map((t) => {
               const wsTask = state.tasks.find((s) => s.task_id === t.task_id);
               if (!wsTask) return t;
+              const wsRev = wsTask.revision;
+              const restRev = t.revision;
+              // 账本模式下 revision 精确标识 DB 提交代次：谁大取谁，相等取 REST 快照，无 revision 走原逻辑
+              if (typeof wsRev === 'number' && typeof restRev === 'number') {
+                return wsRev > restRev ? wsTask : t;
+              }
+              if (typeof wsRev === 'number' && restRev === undefined) {
+                return wsTask;
+              }
               const wsTs = wsTask.update_time ? new Date(wsTask.update_time).getTime() : NaN;
               const restTs = t.update_time ? new Date(t.update_time).getTime() : NaN;
               const wsValid = Number.isFinite(wsTs);

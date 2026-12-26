@@ -468,6 +468,25 @@ export function TaskIsland({ isOpen, onToggle, onClose }: TaskIslandProps) {
                     })();
                     const fileRows = isRunning && ppFiles.length > 0 ? ppFiles : subtasks;
                     const showFileRows = fileRows.length > 0;
+                    const ledgerRaw = (parsed?.pipeline_progress as
+                      | {
+                          ledger?: {
+                            success?: number;
+                            skipped?: number;
+                            failed?: number;
+                            running?: number;
+                            pending?: number;
+                            discovered?: number;
+                            list_growing?: boolean;
+                          };
+                        }
+                      | undefined)?.ledger;
+                    const ledger =
+                      ledgerRaw &&
+                      typeof ledgerRaw.discovered === 'number' &&
+                      ledgerRaw.discovered >= 0
+                        ? ledgerRaw
+                        : null;
 
                     return (
                       <motion.div
@@ -555,6 +574,14 @@ export function TaskIsland({ isOpen, onToggle, onClose }: TaskIslandProps) {
                                           ? '任务已取消'
                                           : '排队中')}
                             </div>
+
+                            {ledger && (
+                              <div className="mt-1.5 text-[11px] text-[var(--color-ash)] tabular-nums leading-relaxed">
+                                成功 {ledger.success ?? 0} · 跳过 {ledger.skipped ?? 0} · 失败 {ledger.failed ?? 0} · 进行中{' '}
+                                {ledger.running ?? 0} · 待处理 {ledger.pending ?? 0} / 已发现 {ledger.discovered}
+                                {ledger.list_growing ? ' · 仍在增长' : ''}
+                              </div>
+                            )}
 
                             {err && (isFailed || isPartial || isPaused) && (
                               <div className="mt-2 text-[11px] text-[var(--color-iron)] leading-relaxed bg-[rgba(239,68,68,0.06)] rounded-lg px-2.5 py-2">

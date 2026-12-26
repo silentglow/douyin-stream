@@ -27,6 +27,11 @@ from media_tools.workers.pipeline_worker import PipelineWorker
 async def _create_task(task_id: str, task_type: str, request_params: dict):
     clear_task_deletion(task_id)
     msg = "任务已启动，准备执行..."
+    from media_tools.scheduler import ledger as task_ledger
+
+    if task_ledger.is_ledger_enabled():
+        await task_ledger.create_task_with_ledger(task_id, task_type, request_params, msg)
+        return
     payload = {**request_params, "msg": msg}
     TaskRepository.create_running(task_id, task_type, payload)
     await notify_task_update(task_id, 0.0, msg, "RUNNING", task_type)
@@ -224,16 +229,28 @@ async def resume_paused_task(task_id: str, task_type: str, original_params: dict
     Workers are cooperative coroutines rather than checkpointable processes, so a
     resumed task starts its workflow over while retaining the same task record.
     """
-    params = {key: value for key, value in original_params.items() if key != "msg"}
+    from media_tools.scheduler import ledger as task_ledger
+
+    ledger_on = task_ledger.is_ledger_enabled()
+    params = (
+        task_ledger.extract_original_params(original_params)
+        if ledger_on
+        else {key: value for key, value in original_params.items() if key != "msg"}
+    )
     for entry in _WORKER_DISPATCHERS:
         if entry.match(task_type, params):
             req = entry.build_request(params)
             message = "任务已恢复，正在重新执行..."
-            TaskRepository.mark_running(
-                task_id,
-                payload=json.dumps({**params, "msg": message}, ensure_ascii=False),
-            )
-            await notify_task_update(task_id, 0.0, message, "RUNNING", task_type)
+            if ledger_on:
+                snap = await task_ledger.reset_for_rerun(task_id, task_type, params, message)
+                if snap is None:
+                    raise HTTPException(status_code=409, detail="任务状态已变化，无法恢复")
+            else:
+                TaskRepository.mark_running(
+                    task_id,
+                    payload=json.dumps({**params, "msg": message}, ensure_ascii=False),
+                )
+                await notify_task_update(task_id, 0.0, message, "RUNNING", task_type)
             if entry.needs_register_local_assets:
                 _register_local_assets(req.file_paths, req.delete_after, req.directory_root)
             _register_background_task(task_id, entry.build_worker(task_id, req, params))
@@ -253,7 +270,12 @@ async def dispatch_new_task(task_id: str, task_type: str, params: dict[str, Any]
 
 async def _retry_task_worker(task_id: str, task_type: str, original_params: dict[str, Any]):
     """创建新任务并重试原任务逻辑。"""
-    original_params.pop("msg", None)
+    from media_tools.scheduler import ledger as task_ledger
+
+    if task_ledger.is_ledger_enabled():
+        original_params = task_ledger.extract_original_params(original_params)
+    else:
+        original_params.pop("msg", None)
 
     for entry in _WORKER_DISPATCHERS:
         if entry.match(task_type, original_params):

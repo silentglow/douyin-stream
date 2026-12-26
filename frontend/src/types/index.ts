@@ -53,6 +53,7 @@ export interface Task {
   auto_retry?: boolean | number;
   update_time?: string;
   priority?: number;
+  revision?: number;
 }
 
 export type PipelineProgressStage =
@@ -138,6 +139,16 @@ export interface PipelineProgressFile {
   stage?: string; // 当前阶段文案，如「云端转写中，已等待 3 分钟…」
 }
 
+export interface TaskLedgerSummary {
+  success: number;
+  skipped: number;
+  failed: number;
+  running: number;
+  pending: number;
+  discovered: number;
+  list_growing?: boolean;
+}
+
 export interface PipelineProgress {
   stage: PipelineProgressStage;
   list?: PipelineProgressCounter;
@@ -146,6 +157,7 @@ export interface PipelineProgress {
   transcribe?: PipelineProgressCounter;
   export?: PipelineProgressExport;
   files?: PipelineProgressFile[];
+  ledger?: TaskLedgerSummary;
 }
 
 export interface ScheduleTask {

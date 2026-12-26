@@ -77,10 +77,21 @@ async def trigger_pipeline(req: PipelineRequest):
     )
 
 
+def _serialize_tasks_for_response(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from media_tools.scheduler import ledger as task_ledger
+
+    if task_ledger.is_ledger_enabled():
+        items_map = task_ledger.load_items_map_sync([r["task_id"] for r in rows])
+        return [task_ledger.serialize_task(r, items_map.get(r["task_id"], [])) for r in rows]
+    for r in rows:
+        r.pop("revision", None)
+    return rows
+
+
 @router.get("/active")
 def get_active_tasks():
     try:
-        return TaskRepository.find_active()
+        return _serialize_tasks_for_response(TaskRepository.find_active())
     except sqlite3.Error:
         logger.exception("get_active_tasks failed")
         raise HTTPException(status_code=500, detail="获取活跃任务失败")
@@ -111,8 +122,13 @@ def _enrich_task_with_pipeline_progress(task: dict[str, Any]) -> None:
 @router.get("/history")
 def get_task_history():
     try:
+        from media_tools.scheduler import ledger as task_ledger
+
+        if task_ledger.is_ledger_enabled():
+            return _serialize_tasks_for_response(TaskRepository.list_recent(200))
         tasks = TaskRepository.list_recent(200)
         for task in tasks:
+            task.pop("revision", None)
             _enrich_task_with_pipeline_progress(task)
         return tasks
     except sqlite3.Error:
@@ -180,8 +196,13 @@ async def delete_task(task_id: str = Path(..., min_length=1, max_length=128)):
 @router.get("/{task_id}")
 def get_task_status(task_id: str = Path(..., min_length=1, max_length=128)):
     try:
+        from media_tools.scheduler import ledger as task_ledger
+
         task = TaskRepository.find_by_id(task_id)
         if task:
+            if task_ledger.is_ledger_enabled():
+                return _serialize_tasks_for_response([task])[0]
+            task.pop("revision", None)
             _enrich_task_with_pipeline_progress(task)
             return task
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -256,8 +277,13 @@ async def resume_task(task_id: str = Path(..., min_length=1, max_length=128)):
             original_params = {}
         if not isinstance(original_params, dict):
             raise HTTPException(status_code=400, detail="任务原始参数无效，无法恢复")
-        for transient_key in ("msg", "result_summary", "subtasks", "total", "completed", "failed", "pipeline_progress"):
-            original_params.pop(transient_key, None)
+        from media_tools.scheduler import ledger as task_ledger
+
+        if task_ledger.is_ledger_enabled():
+            original_params = task_ledger.extract_original_params(original_params)
+        else:
+            for transient_key in ("msg", "result_summary", "subtasks", "total", "completed", "failed", "pipeline_progress"):
+                original_params.pop(transient_key, None)
 
         clear_task_pause_request(task_id)
         clear_cancel_event(task_id)
@@ -356,6 +382,22 @@ async def rerun_task(task_id: str):
             original_params = json.loads(payload_str) if payload_str else {}
         except (json.JSONDecodeError, TypeError):
             original_params = {}
+
+        from media_tools.scheduler import ledger as task_ledger
+
+        if task_ledger.is_ledger_enabled():
+            original_params = task_ledger.extract_original_params(original_params)
+            snap = await task_ledger.reset_for_rerun(
+                task_id,
+                task_type or "pipeline",
+                original_params,
+                "任务已重新开始...",
+                require_statuses=("FAILED", "CANCELLED", "PAUSED"),
+            )
+            if snap is None:
+                raise HTTPException(status_code=409, detail=f"当前状态 {current_status} 不能重新运行")
+            return await _start_task_worker(task_id, task_type, original_params)
+
         original_params.pop("msg", None)
         original_params.pop("result_summary", None)
         original_params.pop("subtasks", None)
@@ -382,6 +424,10 @@ async def retry_task(task_id: str):
             original_params = json.loads(payload_str) if payload_str else {}
         except (json.JSONDecodeError, TypeError):
             original_params = {}
+        from media_tools.scheduler import ledger as task_ledger
+
+        if task_ledger.is_ledger_enabled():
+            original_params = task_ledger.extract_original_params(original_params)
 
         return await _retry_task_worker(task_id, task_type, original_params)
 

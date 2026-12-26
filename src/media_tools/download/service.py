@@ -92,9 +92,9 @@ def download_by_url(
                 import concurrent.futures
 
                 with concurrent.futures.ThreadPoolExecutor() as pool:
-                    raw = pool.submit(asyncio.run, download_aweme_by_url(url)).result()
+                    raw = pool.submit(asyncio.run, download_aweme_by_url(url, task_id=task_id)).result()
             else:
-                raw = asyncio.run(download_aweme_by_url(url))
+                raw = asyncio.run(download_aweme_by_url(url, task_id=task_id))
         else:
             from media_tools.platform.douyin import download_by_url as douyin_download
 

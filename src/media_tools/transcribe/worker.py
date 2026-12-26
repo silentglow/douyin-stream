@@ -130,6 +130,7 @@ async def run_local_transcribe(
     failed_paths: list[str] = []
 
     _pb_done = 0
+    _terminal_keys: set[str] = set()
     # 批量并发时每个文件的实时状态，供任务抽屉「每文件一行」展示
     _file_states: dict[str, dict[str, Any]] = {}
     split_part_paths = {str(part.resolve()) for parts in split_registry.values() for part in parts}
@@ -142,18 +143,22 @@ async def run_local_transcribe(
         title = video_path.stem
         if current == 1 and total_cb == 1:
             _pb_done += 1
-            _file_states[key] = {"title": title, "status": "completed", "stage": "完成"}
+            _terminal_keys.add(key)
+            _file_states[key] = {"title": title, "status": "completed", "stage": "完成", "video_path": key}
             if delete_after and str(video_path.resolve()) not in split_part_paths:
                 transcript_file = _lookup_recorded_transcript_file(video_path, output_dir)
                 _delete_source_after_transcribe(video_path, transcript_file, output_dir)
         else:
             is_failed = "已达最大尝试次数" in status
+            if is_failed:
+                _terminal_keys.add(key)
             _file_states[key] = {
                 "title": title,
                 "status": "failed" if is_failed else "running",
                 "stage": status,
+                "video_path": key,
             }
-        progress = 0.02 + 0.93 * (_pb_done / total) if total > 0 else 0.02
+        progress = 0.02 + 0.93 * (len(_terminal_keys) / total) if total > 0 else 0.02
         transcribe_info: dict[str, Any] = {"done": _pb_done, "total": total, "current_video": title}
         if account_id:
             transcribe_info["account_id"] = account_id
@@ -270,43 +275,96 @@ async def run_local_transcribe(
     }
 
 
-def _build_progress_callback(update_progress_fn, base_progress: float):
-    """构建转写进度回调，将单视频完成事件聚合为批量进度。"""
-    _pb_done = 0
-    _file_states: dict[str, dict[str, Any]] = {}
-    # 抓住主事件循环：上传分片进度回调会在 to_thread 工作线程触发，需投递回此循环（见 _dispatch_progress）
-    _main_loop = asyncio.get_running_loop()
+def _build_progress_callback(
+    update_progress_fn,
+    base_progress: float,
+    total_files: int | None = None,
+    end_progress: float = 0.95,
+):
+    """构建转写进度回调，将单视频完成事件聚合为批量进度。
 
-    def _progress_callback(current: int, total: int, video_path: Path, status: str, account_id: str | None = None):
-        nonlocal _pb_done
+    修复旧实现用回调形参 total（恒为 1）遮蔽批量总数导致首个文件就跳 100% 的问题：
+    - total 固定取本批次文件总数 total_files；
+    - done 统计成功数，进度比例按终态文件数（成功 ∪ 终态失败，按 path 去重）推进；
+    - 进度在 [base_progress, end_progress] 内单调不减。
+    """
+    _pb_done = 0
+    _failed_done = 0
+    _terminal_keys: set[str] = set()
+    _file_states: dict[str, dict[str, Any]] = {}
+    _last_sent = float(base_progress)
+    _span_end = min(0.99, max(float(base_progress), float(end_progress)))
+    # 抓住主事件循环：上传分片进度回调会在 to_thread 工作线程触发，需投递回此循环（见 _dispatch_progress）
+    try:
+        _main_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        from media_tools.core import background
+
+        _main_loop = background.get_main_loop()
+
+    def _progress_callback(current: int, total_cb: int, video_path: Path, status: str, account_id: str | None = None):
+        nonlocal _pb_done, _failed_done, _last_sent
+        del total_cb  # 回调的 total 是单视频语义（恒为 1），不可用作批量分母
         key = str(video_path)
         title = video_path.stem
-        if current == 1 and total == 1:
-            _pb_done += 1
-            _file_states[key] = {"title": title, "status": "completed", "stage": "完成"}
+        was_terminal = key in _terminal_keys
+        if current == 1:
+            _file_states[key] = {"title": title, "status": "completed", "stage": "完成", "video_path": key}
+            _terminal_keys.add(key)
+            if not was_terminal:
+                _pb_done += 1
         else:
             is_failed = "已达最大尝试次数" in status
-            _file_states[key] = {"title": title, "status": "failed" if is_failed else "running", "stage": status}
-        progress = base_progress + (1.0 - base_progress) * (_pb_done / total) if total > 0 else base_progress
-        transcribe_info: dict[str, Any] = {"done": _pb_done, "total": total, "current_video": title}
+            if is_failed and not was_terminal:
+                _failed_done += 1
+            if is_failed:
+                _terminal_keys.add(key)
+            _file_states[key] = {
+                "title": title,
+                "status": "failed" if is_failed else "running",
+                "stage": status,
+                "video_path": key,
+            }
+        total = int(total_files) if total_files and total_files > 0 else max(1, len(_file_states))
+        ratio = min(1.0, len(_terminal_keys) / total) if total > 0 else 0.0
+        progress = max(_last_sent, base_progress + (_span_end - base_progress) * ratio)
+        progress = min(_span_end, progress)
+        _last_sent = progress
+
+        transcribe_info: dict[str, Any] = {
+            "done": _pb_done,
+            "failed": _failed_done,
+            "total": total,
+            "current_video": title,
+        }
         if account_id:
             transcribe_info["account_id"] = account_id
         pp = {"transcribe": transcribe_info, "files": list(_file_states.values())}
         top_msg = f"{title} · {status}"
-        try:
-            result = update_progress_fn(progress, top_msg, "transcribe", pp)
-        except TypeError:
-            try:
-                result = update_progress_fn(progress, top_msg, "transcribe")
-            except TypeError:
-                result = update_progress_fn(progress, top_msg)
+        result = _invoke_progress_compat(update_progress_fn, progress, top_msg, "transcribing", pp)
         if inspect.isawaitable(result):
-            _dispatch_progress(result, _main_loop)
+            if _main_loop is not None:
+                _dispatch_progress(result, _main_loop)
+            else:
+                result.close()
         elif result is not None:
             logger.warning(f"update_progress_fn 返回非协程: {type(result)}")
         return None
 
     return _progress_callback
+
+
+def _invoke_progress_compat(update_progress_fn, progress: float, msg: str, stage: str, pp: dict | None = None):
+    """按位置参数优先调用进度函数，兼容 stage/pipeline_progress 有无的多种签名。"""
+    if pp is not None:
+        try:
+            return update_progress_fn(progress, msg, stage, pp)
+        except TypeError:
+            pass
+    try:
+        return update_progress_fn(progress, msg, stage)
+    except TypeError:
+        return update_progress_fn(progress, msg)
 
 
 def _extract_export_file(report) -> str | None:
@@ -670,7 +728,7 @@ async def run_pipeline_for_user(
     # _fire_progress 在 transcribe_with_retry 内按单视频语义上报 (current=0/1, total=1)，
     # 但前端需要批量进度。闭包内自己维护 done 计数，按 "current==1 and total==1"
     # 识别单个视频完成，从而把进度平滑推进到 0.4→1.0。
-    orchestrator.on_progress = _build_progress_callback(update_progress_fn, 0.4)
+    orchestrator.on_progress = _build_progress_callback(update_progress_fn, 0.4, total_files=len(new_files))
 
     # 转换为 Path 对象
     video_paths = [Path(f) for f in new_files]
@@ -739,7 +797,7 @@ async def run_batch_pipeline(
     # 使用批量并发转写
     # 与 run_pipeline_for_user 同理：_fire_progress 按单视频语义上报，
     # 闭包内维护 done 计数，把进度平滑推进。
-    orchestrator.on_progress = _build_progress_callback(update_progress_fn, 0.4)
+    orchestrator.on_progress = _build_progress_callback(update_progress_fn, 0.4, total_files=len(new_files))
 
     video_paths = [Path(f) for f in new_files]
     report = await orchestrator.transcribe_batch(video_paths, resume=False)
@@ -770,8 +828,9 @@ async def run_batch_pipeline(
 
 async def run_download_only(video_urls: list[str], update_progress_fn, task_id: str | None = None):
     """仅下载视频，不转写"""
-    from media_tools.download.service import DownloadResult
+    from media_tools.download.service import DownloadResult, resolve_platform
     from media_tools.download.service import download_by_url as download_router
+    from media_tools.scheduler import ledger as task_ledger
 
     total = len(video_urls)
     if total == 0:
@@ -780,15 +839,33 @@ async def run_download_only(video_urls: list[str], update_progress_fn, task_id: 
     success_count = 0
     failed_count = 0
     subtasks: list[dict] = []
+    ledger_on = bool(task_id) and task_ledger.is_ledger_enabled()
+
+    def _ledger_by_url(url: str) -> bool:
+        # 抖音（单视频或主页）由平台层按真实 aweme_id 记账并做落盘核对，这里不重复写 URL 行
+        return ledger_on and resolve_platform(url) != "douyin"
 
     for i, url in enumerate(video_urls):
+        cur_p = 0.68 * (i / total) if ledger_on else i / total
         await call_progress(
             update_progress_fn,
-            i / total,
+            cur_p,
             f"正在下载 ({i + 1}/{total})",
             stage="download",
             pipeline_progress={"download": {"done": i, "total": total}},
         )
+        if ledger_on:
+            task_ledger.report_items_threadsafe(
+                task_id,
+                [],
+                msg=f"正在下载第 {i + 1} 个：{url}",
+                stage="downloading",
+                list_complete=False,
+            )
+        if _ledger_by_url(url):
+            task_ledger.report_url_result_threadsafe(
+                task_id, url, task_ledger.ITEM_RUNNING, title=url, msg=f"正在下载第 {i + 1} 个：{url}"
+            )
         try:
             result = await asyncio.wait_for(
                 asyncio.to_thread(download_router, url, 1, True, True, task_id),
@@ -802,6 +879,32 @@ async def run_download_only(video_urls: list[str], update_progress_fn, task_id: 
             ):
                 success_count += 1
                 subtasks.append({"title": url, "status": "completed"})
+                if _ledger_by_url(url):
+                    raw_files = (
+                        result.new_files
+                        if isinstance(result, DownloadResult)
+                        else result.get("new_files") or []
+                    )
+                    landed = [f for f in raw_files if isinstance(f, str) and Path(f).exists()]
+                    if landed:
+                        item_status = task_ledger.ITEM_COMPLETED
+                        item_path: str | None = landed[0]
+                    elif raw_files:
+                        # 声明有文件但磁盘上不存在：按失败如实记账（任务返回值不改，保持与旧调用方兼容）
+                        item_status = task_ledger.ITEM_FAILED
+                        item_path = None
+                    else:
+                        # 未给出 new_files（例如本地已有跳过）记 skipped
+                        item_status = task_ledger.ITEM_SKIPPED
+                        item_path = None
+                    task_ledger.report_url_result_threadsafe(
+                        task_id,
+                        url,
+                        item_status,
+                        local_path=item_path,
+                        error="声明落盘但文件不存在" if item_status == task_ledger.ITEM_FAILED else None,
+                        msg=f"已处理第 {i + 1} 个：{url}",
+                    )
             else:
                 failed_count += 1
                 if isinstance(result, DownloadResult):
@@ -811,14 +914,25 @@ async def run_download_only(video_urls: list[str], update_progress_fn, task_id: 
                 else:
                     err_text = "下载失败"
                 subtasks.append({"title": url, "status": "failed", "error": err_text})
+                if _ledger_by_url(url):
+                    task_ledger.report_url_result_threadsafe(
+                        task_id, url, task_ledger.ITEM_FAILED, error=err_text, msg=f"下载失败：{err_text}"
+                    )
         except TimeoutError:
             logger.error(f"下载超时 {url}")
             failed_count += 1
             subtasks.append({"title": url, "status": "failed", "error": "下载超时"})
+            if _ledger_by_url(url):
+                task_ledger.report_url_result_threadsafe(task_id, url, task_ledger.ITEM_FAILED, error="下载超时")
         except (OSError, RuntimeError, ValueError) as exc:
             logger.error(f"下载失败 {url}: {exc}")
             failed_count += 1
             subtasks.append({"title": url, "status": "failed", "error": str(exc)})
+            if _ledger_by_url(url):
+                task_ledger.report_url_result_threadsafe(task_id, url, task_ledger.ITEM_FAILED, error=str(exc))
+
+    if ledger_on:
+        task_ledger.report_items_threadsafe(task_id, [], list_complete=True, stage="auditing")
 
     return {
         "success_count": success_count,

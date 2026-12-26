@@ -10,6 +10,8 @@ from .scheduled import create_indexes as create_scheduled_indexes
 from .scheduled import create_table as create_scheduled_table
 from .settings import create_indexes as create_settings_indexes
 from .settings import create_table as create_settings_table
+from .task_items import create_indexes as create_task_items_indexes
+from .task_items import create_table as create_task_items_table
 from .tasks import create_indexes as create_tasks_indexes
 from .tasks import create_table as create_tasks_table
 from .transcribe import create_indexes as create_transcribe_indexes
@@ -27,6 +29,8 @@ def init_schema(conn):
     create_assets_indexes(conn)
     create_tasks_table(conn)
     create_tasks_indexes(conn)
+    create_task_items_table(conn)
+    create_task_items_indexes(conn)
     create_auth_table(conn)
     create_auth_indexes(conn)
     create_accounts_table(conn)

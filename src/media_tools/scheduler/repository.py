@@ -303,6 +303,42 @@ class TaskRepository:
     def patch_payload(task_id: str, patch: dict[str, Any]) -> None:
         if not patch:
             return
+        from media_tools.scheduler import ledger as task_ledger
+
+        if task_ledger.is_ledger_enabled():
+            serialized: dict[str, Any] | None = None
+            with task_ledger.ledger_conn() as conn:
+                row = conn.execute("SELECT payload FROM task_queue WHERE task_id = ?", (task_id,)).fetchone()
+                if row is None:
+                    return
+                base: dict[str, Any] = {}
+                if row["payload"]:
+                    try:
+                        parsed = json.loads(str(row["payload"]))
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        parsed = {}
+                    if isinstance(parsed, dict):
+                        base = parsed
+                original_params_snapshot = base.get("params") if isinstance(base.get("params"), dict) else None
+                clean_patch = {k: v for k, v in patch.items() if k != "params"}
+                base.update(clean_patch)
+                if original_params_snapshot is not None:
+                    base["params"] = original_params_snapshot
+                try:
+                    conn.execute(
+                        "UPDATE task_queue SET payload=?, update_time=?, revision=COALESCE(revision,0)+1 WHERE task_id=?",
+                        (json.dumps(base, ensure_ascii=False), datetime.now().isoformat(), task_id),
+                    )
+                except sqlite3.OperationalError:
+                    conn.execute(
+                        "UPDATE task_queue SET payload=?, update_time=? WHERE task_id=?",
+                        (json.dumps(base, ensure_ascii=False), datetime.now().isoformat(), task_id),
+                    )
+                serialized = task_ledger.refresh_serialized_in_conn(conn, task_id)
+            if serialized is not None:
+                task_ledger.broadcast_snapshot_threadsafe(serialized)
+            return
+
         now = datetime.now().isoformat()
         with get_db_connection() as conn:
             cursor = conn.execute("SELECT payload FROM task_queue WHERE task_id = ?", (task_id,))
@@ -328,6 +364,18 @@ class TaskRepository:
     @staticmethod
     def set_auto_retry(task_id: str, enabled: bool) -> None:
         """设置自动重试"""
+        from media_tools.scheduler import ledger as task_ledger
+
+        if task_ledger.is_ledger_enabled():
+            with task_ledger.ledger_conn() as conn:
+                conn.execute(
+                    "UPDATE task_queue SET auto_retry = ?, revision = COALESCE(revision, 0) + 1 WHERE task_id = ?",
+                    (1 if enabled else 0, task_id),
+                )
+                snap = task_ledger.refresh_serialized_in_conn(conn, task_id)
+            if snap:
+                task_ledger.broadcast_snapshot_threadsafe(snap)
+            return
         with get_db_connection() as conn:
             conn.execute(
                 "UPDATE task_queue SET auto_retry = ? WHERE task_id = ?",
@@ -349,10 +397,18 @@ class TaskRepository:
     # ---------- DELETE ----------
 
     @staticmethod
+    def _cleanup_items_for_deleted(conn: sqlite3.Connection, task_ids: list[str]) -> None:
+        from media_tools.scheduler.ledger import delete_items_in_conn
+
+        for tid in task_ids:
+            delete_items_in_conn(conn, "WHERE task_id = ?", (tid,))
+
+    @staticmethod
     def delete(task_id: str) -> None:
         """删除单个任务"""
         with get_db_connection() as conn:
             conn.execute("DELETE FROM task_queue WHERE task_id = ?", (task_id,))
+            TaskRepository._cleanup_items_for_deleted(conn, [task_id])
             conn.commit()
 
     @staticmethod
@@ -360,19 +416,33 @@ class TaskRepository:
         """清除历史任务"""
         cutoff = datetime.now() - timedelta(hours=hours)
         with get_db_connection() as conn:
-            conn.execute(
+            cur = conn.execute(
                 "DELETE FROM task_queue WHERE status IN ('COMPLETED', 'FAILED', 'CANCELLED') AND update_time < ?",
                 (cutoff.isoformat(),),
             )
+            if cur.rowcount:
+                from media_tools.scheduler.ledger import delete_items_in_conn
+
+                delete_items_in_conn(
+                    conn,
+                    "WHERE task_id NOT IN (SELECT task_id FROM task_queue)",
+                )
             conn.commit()
 
     @staticmethod
     def clear_all_history() -> None:
         """清除所有已完成/失败/取消的任务"""
         with get_db_connection() as conn:
-            conn.execute(
+            cur = conn.execute(
                 "DELETE FROM task_queue WHERE status IN ('COMPLETED', 'FAILED', 'CANCELLED')",
             )
+            if cur.rowcount:
+                from media_tools.scheduler.ledger import delete_items_in_conn
+
+                delete_items_in_conn(
+                    conn,
+                    "WHERE task_id NOT IN (SELECT task_id FROM task_queue)",
+                )
             conn.commit()
 
     @staticmethod
@@ -394,6 +464,8 @@ class TaskRepository:
             else:
                 rows = conn.execute("SELECT task_id FROM task_queue").fetchall()
                 conn.execute("DELETE FROM task_queue")
+            deleted_ids = [str(r["task_id"] if isinstance(r, sqlite3.Row) else r[0]) for r in rows]
+            TaskRepository._cleanup_items_for_deleted(conn, deleted_ids)
             conn.commit()
 
         deleted: list[str] = []

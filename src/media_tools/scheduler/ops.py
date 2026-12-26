@@ -42,6 +42,8 @@ def _get_stale_minutes_for_stage(stage: str, default_minutes: int) -> int:
     normalized = stage.strip().lower()
     if normalized == "upload":
         return max(default_minutes, UPLOAD_STAGE_STALE_MINUTES)
+    if normalized == "uploading":
+        return max(default_minutes, UPLOAD_STAGE_STALE_MINUTES)
     return default_minutes
 
 
@@ -72,6 +74,10 @@ def cleanup_stale_tasks(
         ).fetchall()
 
         recovered_count = 0
+        from media_tools.scheduler import ledger as task_ledger
+
+        ledger_on = task_ledger.is_ledger_enabled()
+        stale_marked_ids: list[str] = []
         for row in rows:
             task_id = row["task_id"]
             update_time_raw = row["update_time"]
@@ -87,22 +93,42 @@ def cleanup_stale_tasks(
 
             error_msg = SERVER_RESTART_ERROR if is_startup else "任务长时间没有更新，已自动标记为失败，请重新发起。"
 
-            conn.execute(
-                """
-                UPDATE task_queue
-                SET
-                    status = 'FAILED',
-                    progress = 0.0,
-                    error_msg = CASE
-                        WHEN error_msg IS NULL OR error_msg = '' THEN ?
-                        ELSE error_msg
-                    END,
-                    update_time = ?
-                WHERE task_id = ?
-                  AND status IN ('PENDING', 'RUNNING')
-                """,
-                (error_msg, now_iso, task_id),
-            )
+            if ledger_on:
+                conn.execute(
+                    """
+                    UPDATE task_queue
+                    SET
+                        status = 'FAILED',
+                        error_msg = CASE
+                            WHEN error_msg IS NULL OR error_msg = '' THEN ?
+                            ELSE error_msg
+                        END,
+                        update_time = ?,
+                        revision = COALESCE(revision, 0) + 1
+                    WHERE task_id = ?
+                      AND status IN ('PENDING', 'RUNNING')
+                    """,
+                    (error_msg, now_iso, task_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE task_queue
+                    SET
+                        status = 'FAILED',
+                        progress = 0.0,
+                        error_msg = CASE
+                            WHEN error_msg IS NULL OR error_msg = '' THEN ?
+                            ELSE error_msg
+                        END,
+                        update_time = ?
+                    WHERE task_id = ?
+                      AND status IN ('PENDING', 'RUNNING')
+                    """,
+                    (error_msg, now_iso, task_id),
+                )
+            if ledger_on:
+                stale_marked_ids.append(task_id)
             recovered_count += 1
 
         if is_startup and recovered_count > 0:
@@ -133,6 +159,22 @@ def cleanup_stale_tasks(
                 ")",
                 (excess,),
             )
+
+        # 级联清理已删除任务对应的账本条目；在 task_items 未建表时静默跳过
+        try:
+            task_ledger.delete_items_in_conn(
+                conn,
+                "WHERE task_id NOT IN (SELECT task_id FROM task_queue)",
+            )
+            for tid in stale_marked_ids:
+                conn.execute(
+                    "UPDATE task_items SET status = 'failed', updated_at = ? "
+                    "WHERE task_id = ? AND status IN ('running', 'pending')",
+                    (now_iso, tid),
+                )
+                task_ledger.refresh_serialized_in_conn(conn, tid)
+        except sqlite3.Error:
+            pass
 
         return recovered_count
     finally:
@@ -209,6 +251,20 @@ async def update_task_progress(
     stage: str = "",
     pipeline_progress: dict | None = None,
 ):
+    from media_tools.scheduler import ledger as task_ledger
+
+    if task_ledger.is_ledger_enabled():
+        await task_ledger.update_task_progress(
+            task_id,
+            progress,
+            msg,
+            task_type,
+            result_summary=result_summary,
+            subtasks=subtasks,
+            stage=stage,
+            pipeline_progress=pipeline_progress,
+        )
+        return
     if is_task_deleted(task_id):
         return
     updated = False
@@ -287,6 +343,10 @@ async def update_task_progress(
 
 async def _mark_task_paused(task_id: str, task_type: str) -> bool:
     """Persist a cooperative pause without allowing late worker updates to revive it."""
+    from media_tools.scheduler import ledger as task_ledger
+
+    if task_ledger.is_ledger_enabled():
+        return await task_ledger.mark_paused(task_id, task_type)
     msg = "任务已暂停"
     updated = False
     progress = 0.0
@@ -319,6 +379,11 @@ async def _mark_task_paused(task_id: str, task_type: str) -> bool:
 
 
 async def _mark_task_cancelled(task_id: str, task_type: str) -> None:
+    from media_tools.scheduler import ledger as task_ledger
+
+    if task_ledger.is_ledger_enabled():
+        await task_ledger.mark_cancelled(task_id, task_type)
+        return
     msg = "任务已取消"
     updated = False
     progress = 0.0
@@ -367,6 +432,19 @@ async def _complete_task(
     result_summary: dict | None = None,
     subtasks: list | None = None,
 ) -> None:
+    from media_tools.scheduler import ledger as task_ledger
+
+    if task_ledger.is_ledger_enabled():
+        await task_ledger.complete_task(
+            task_id,
+            task_type,
+            msg,
+            status=status,
+            error_msg=error_msg,
+            result_summary=result_summary,
+            subtasks=subtasks,
+        )
+        return
     pipeline_progress: dict | None = None
     progress_for_notify: float = 0.0
     db_task_type = task_type
@@ -429,6 +507,11 @@ async def _complete_task(
 
 
 async def _fail_task(task_id: str, task_type: str, error: str) -> None:
+    from media_tools.scheduler import ledger as task_ledger
+
+    if task_ledger.is_ledger_enabled():
+        await task_ledger.fail_task(task_id, task_type, error)
+        return
     updated = False
     progress = 0.0
     db_task_type = task_type

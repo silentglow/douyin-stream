@@ -71,6 +71,19 @@ def set_db_path(path: str) -> None:
 
 
 # --- Connection management ---
+def open_db_connection(db_path: str | None = None, *, timeout: float = 15.0) -> sqlite3.Connection:
+    """打开独立短连接（非线程本地缓存），调用方负责 commit/rollback/close。
+
+    供需要严格事务边界（如账本 BEGIN IMMEDIATE 多表原子提交）或跨线程短查询的场景使用，
+    避免嵌套 `with get_db_connection()` 提前提交外层事务。
+    """
+    conn = sqlite3.connect(db_path or get_db_path(), timeout=timeout)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout = 15000")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 @contextmanager
 def get_db() -> Generator[sqlite3.Connection, None, None]:
     conn = sqlite3.connect(get_db_path(), timeout=15.0)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sqlite3
@@ -66,6 +67,11 @@ def schedule_auto_retry(task_id: str) -> None:
 
 
 async def handle_auto_retry(task_id: str) -> None:
+    from media_tools.scheduler import ledger as task_ledger
+
+    if task_ledger.is_ledger_enabled():
+        await _handle_auto_retry_ledger(task_id)
+        return
     db_marked_running = False
     try:
         with get_db_connection() as conn:
@@ -134,11 +140,96 @@ async def handle_auto_retry(task_id: str) -> None:
             _rollback_running_to_failed(task_id)
 
 
+async def _handle_auto_retry_ledger(task_id: str) -> None:
+    """账本开启时的自动重试：params 快照保持纯净，_retry_count 存运行态顶层。"""
+    from media_tools.scheduler import ledger as task_ledger
+    from media_tools.store.db import open_db_connection
+
+    db_marked_running = False
+    try:
+        conn = open_db_connection()
+        try:
+            row = conn.execute(
+                "SELECT task_type, payload, auto_retry, status FROM task_queue WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row or not (row["auto_retry"] or 0) or row["status"] != "FAILED":
+            return
+        task_type = row["task_type"]
+        try:
+            parsed = json.loads(row["payload"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            parsed = {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+
+        original_params = task_ledger.extract_original_params(parsed)
+        if not _is_auto_retry_supported(task_type, original_params):
+            logger.info(f"任务 {task_id} 类型 {task_type!r} 不支持自动重试，跳过")
+            return
+
+        retry_count = int(parsed.get("_retry_count", 0) or 0)
+        if retry_count >= MAX_AUTO_RETRY:
+            logger.info(f"任务 {task_id} 已达最大自动重试次数 ({MAX_AUTO_RETRY})")
+            return
+
+        next_count = retry_count + 1
+        await _backoff_sleep(task_id, retry_count)
+
+        snap = await task_ledger.reset_for_rerun(
+            task_id,
+            task_type or "pipeline",
+            original_params,
+            f"自动重试 ({next_count}/{MAX_AUTO_RETRY})...",
+            require_statuses=("FAILED",),
+            extra_runtime={"_retry_count": next_count},
+            extra_columns={"auto_retry": 1},
+        )
+        if snap is None:
+            logger.info(f"任务 {task_id} 状态已变更，跳过自动重试")
+            return
+        db_marked_running = True
+
+        from media_tools.scheduler.dispatcher import _start_task_worker
+
+        await _start_task_worker(task_id, task_type, {**original_params, "_retry_count": next_count})
+    except asyncio.CancelledError:
+        if db_marked_running:
+            _rollback_running_to_failed(task_id)
+        logger.info(f"自动重试被取消 task_id={task_id}")
+        raise
+    except (TimeoutError, sqlite3.Error, OSError, RuntimeError):
+        logger.exception(f"自动重试失败 task_id={task_id}")
+        if db_marked_running:
+            _rollback_running_to_failed(task_id)
+
+
 def _rollback_running_to_failed(task_id: str) -> None:
     """auto retry 已写 RUNNING 但后续失败/被取消时，立即把状态回滚为 FAILED。
 
     WHERE status='RUNNING' 保护：若 worker 已自己更新到 CANCELLED/FAILED 等终态，本次 UPDATE 是 no-op。
     """
+    from media_tools.scheduler import ledger as task_ledger
+
+    if task_ledger.is_ledger_enabled():
+        async def _rollback_async() -> None:
+            def _tx(conn) -> dict | None:
+                cur = conn.execute(
+                    "UPDATE task_queue SET status='FAILED', revision=COALESCE(revision,0)+1 "
+                    "WHERE task_id=? AND status='RUNNING'",
+                    (task_id,),
+                )
+                if cur.rowcount == 0:
+                    return None
+                return task_ledger.refresh_serialized_in_conn(conn, task_id)
+
+            await task_ledger.run_write(_tx)
+
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop().create_task(_rollback_async())
+        return
     try:
         with get_db_connection() as conn:
             conn.execute(

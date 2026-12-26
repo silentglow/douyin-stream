@@ -47,7 +47,7 @@ class AwemeRecoverWorker(BaseWorker):
 
         await self.report_progress(0.05, f"补齐下载：{display_name}", stage="downloading")
         url = f"https://www.douyin.com/video/{aweme_id}"
-        dl = await download_aweme_by_url(url)
+        dl = await download_aweme_by_url(url, task_id=task_id)
         if not isinstance(dl, dict) or not dl.get("success"):
             raise RuntimeError(f"补齐下载失败: {dl!r}")
 

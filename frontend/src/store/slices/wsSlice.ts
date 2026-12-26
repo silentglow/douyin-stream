@@ -52,7 +52,38 @@ export function parseTaskWsMessage(raw: string, existingTask?: Task): ParsedTask
   const taskId = typeof body.task_id === 'string' ? body.task_id : '';
   if (!taskId) return { kind: 'ignore' };
 
+  const hasRevision = typeof body.revision === 'number' && Number.isFinite(body.revision);
+  const revision = hasRevision ? (body.revision as number) : undefined;
+
+  // 阶段 1 账本模式（带 revision）：直接采用帧内 task 快照，与 REST 序列化完全一致，不合并旧 payload
+  if (hasRevision && isPlainObject(body.task)) {
+    const t = body.task;
+    let payloadStr: string | undefined;
+    if (typeof t.payload === 'string') {
+      payloadStr = t.payload;
+    } else if (isPlainObject(t.payload)) {
+      payloadStr = JSON.stringify(t.payload);
+    }
+    const update: Partial<Task> & { task_id: string } = {
+      task_id: taskId,
+      revision,
+      update_time:
+        typeof t.update_time === 'string' && t.update_time
+          ? t.update_time
+          : typeof body.update_time === 'string' && body.update_time
+            ? body.update_time
+            : new Date().toISOString(),
+    };
+    if (typeof t.progress === 'number' && Number.isFinite(t.progress)) update.progress = t.progress;
+    if (typeof t.status === 'string' && t.status) update.status = t.status;
+    if (typeof t.task_type === 'string' && t.task_type && t.task_type !== 'unknown') update.task_type = t.task_type;
+    if (payloadStr !== undefined) update.payload = payloadStr;
+    if (typeof t.error_msg === 'string' && t.error_msg) update.error_msg = t.error_msg;
+    return { kind: 'task_update', update };
+  }
+
   const update: Partial<Task> & { task_id: string } = {
+    ...(hasRevision ? { revision } : {}),
     task_id: taskId,
     update_time: typeof body.update_time === 'string' && body.update_time ? body.update_time : new Date().toISOString(),
   };
@@ -74,9 +105,10 @@ export function parseTaskWsMessage(raw: string, existingTask?: Task): ParsedTask
   const hasStage = typeof body.stage === 'string' && body.stage.length > 0;
   const hasResultSummary = isPlainObject(body.result_summary) && Object.keys(body.result_summary).length > 0;
 
-  if ('msg' in body || hasPipelineProgress || hasStage || hasResultSummary || Array.isArray(body.subtasks)) {
+  if (hasRevision || 'msg' in body || hasPipelineProgress || hasStage || hasResultSummary || Array.isArray(body.subtasks)) {
     let payload: Record<string, unknown> = {};
-    if (existingTask?.payload) {
+    // 带 revision 的帧不信任本地旧 payload（可能带估算覆盖），只使用帧内字段
+    if (!hasRevision && existingTask?.payload) {
       try {
         const parsed: unknown = JSON.parse(existingTask.payload);
         if (isPlainObject(parsed)) {
@@ -86,9 +118,9 @@ export function parseTaskWsMessage(raw: string, existingTask?: Task): ParsedTask
         payload = {};
       }
     }
-    if (msg) payload.msg = msg;
-    // 仅非空 subtasks 覆盖，避免空数组或占位列表抹掉真实子任务
-    if (Array.isArray(body.subtasks) && body.subtasks.length > 0) {
+    if ('msg' in body) payload.msg = msg;
+    // 带 revision 时允许空数组清空；旧帧仅非空 subtasks 覆盖
+    if (Array.isArray(body.subtasks) && (hasRevision || body.subtasks.length > 0)) {
       payload.subtasks = body.subtasks;
     }
     if (hasResultSummary) {

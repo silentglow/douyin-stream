@@ -166,7 +166,18 @@ def _register_system_jobs() -> None:
 
             task_id = str(uuid.uuid4())
             try:
-                TaskRepository.create_running(task_id, "creator_sync_incremental", {"uid": uid, "mode": "incremental"})
+                from media_tools.scheduler import ledger as task_ledger
+
+                if task_ledger.is_ledger_enabled():
+                    fut_init = asyncio.run_coroutine_threadsafe(
+                        task_ledger.create_task_with_ledger(
+                            task_id, "creator_sync_incremental", {"uid": uid, "mode": "incremental"}
+                        ),
+                        main_loop,
+                    )
+                    fut_init.result(timeout=10)
+                else:
+                    TaskRepository.create_running(task_id, "creator_sync_incremental", {"uid": uid, "mode": "incremental"})
             except (sqlite3.Error, OSError, ValueError) as e:
                 logger.error(f"[自动同步] 创建任务失败 {uid}: {e}")
                 continue

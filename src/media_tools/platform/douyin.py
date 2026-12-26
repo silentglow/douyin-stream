@@ -684,6 +684,43 @@ def _load_db_downloaded_aweme_ids(uid: str) -> set[str]:
     return ids
 
 
+def _ledger_download_progress(done: int, total_discovered: int, list_complete: bool, fetch_done: bool) -> float | None:
+    """账本模式下的下载阶段进度（区间 0.05→0.68，绝不虚构单文件字节百分比）。"""
+    if not fetch_done:
+        # 列表抓取阶段固定低水位缓慢提示（真实条目数由 ledger 汇总给出）
+        return None
+    span = 0.68 - 0.05
+    if total_discovered <= 0:
+        return 0.68 if list_complete else 0.05
+    ratio = min(1.0, max(0.0, done / total_discovered))
+    value = 0.05 + span * ratio
+    if list_complete:
+        value = max(value, 0.68)
+    return round(value, 4)
+
+
+def _lookup_ledger_downloaded_path(aweme_id: str, downloads_path: Path) -> str | None:
+    """落盘核对：仅当 media_assets 记录且磁盘文件真实存在（且非空）时返回绝对路径。"""
+    if not aweme_id:
+        return None
+    try:
+        from media_tools.store.db import get_db_connection
+
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT video_path FROM media_assets WHERE asset_id = ?", (str(aweme_id),))
+            row = cursor.fetchone()
+            rel = (row[0] if isinstance(row, tuple) else row["video_path"]) if row else None
+            if not rel:
+                return None
+            full_path = downloads_path / str(rel)
+            if full_path.exists() and full_path.is_file() and full_path.stat().st_size > 0:
+                return str(full_path)
+    except (sqlite3.Error, OSError, TypeError, KeyError):
+        return None
+    return None
+
+
 async def _download_with_stats(
     url: str,
     max_counts: int | None = None,
@@ -715,6 +752,9 @@ async def _download_with_stats(
         update_current_video,
         update_stage,
     )
+    from media_tools.scheduler import ledger as task_ledger
+
+    ledger_on = bool(task_id) and task_ledger.is_ledger_enabled()
 
     logger.info(f"开始下载: {url}")
     kwargs = _get_f2_kwargs()
@@ -746,6 +786,10 @@ async def _download_with_stats(
     if task_id:
         init_download_progress(task_id, total=max_counts or 0)
         update_stage(task_id, Stage.FETCHING)
+    if ledger_on:
+        task_ledger.report_items_threadsafe(
+            task_id, [], msg="正在获取视频列表...", stage="fetching", list_complete=False
+        )
 
     # 初始化 Handler
     handler = DouyinHandler(kwargs)
@@ -841,12 +885,14 @@ async def _download_with_stats(
                 total_stats_saved += stats_saved
 
                 # 增量/全量：过滤或全量重拉
+                skipped_videos: list = []
                 if skip_existing:
                     new_videos, skipped = _select_videos_to_download(video_list, existing_videos, corrupt_files)
                     total_skipped += skipped
                     # 更新跳过的视频进度
                     for video in video_list:
                         if video not in new_videos:
+                            skipped_videos.append(video)
                             title = video.get("desc", "") if isinstance(video, dict) else getattr(video, "desc", "")
                             aweme_id = (
                                 video.get("aweme_id", "") if isinstance(video, dict) else getattr(video, "aweme_id", "")
@@ -855,6 +901,30 @@ async def _download_with_stats(
                                 increment_skipped(task_id, str(title or aweme_id or "未知"))
                 else:
                     new_videos = list(video_list)
+
+                if ledger_on:
+                    skip_entries = []
+                    for v in skipped_videos:
+                        t = v.get("desc", "") if isinstance(v, dict) else getattr(v, "desc", "")
+                        aid = v.get("aweme_id", "") if isinstance(v, dict) else getattr(v, "aweme_id", "")
+                        if aid:
+                            skip_entries.append(
+                                {
+                                    "aweme_id": str(aid),
+                                    "title": str(t or aid),
+                                    "status": task_ledger.ITEM_SKIPPED,
+                                    "stage": "downloading",
+                                    "clear_error": True,
+                                    "reset_local_path": True,
+                                }
+                            )
+                    task_ledger.report_items_threadsafe(
+                        task_id,
+                        skip_entries,
+                        msg=f"已发现 {all_videos_count} 个视频（跳过 {total_skipped} 个已有）",
+                        stage="downloading" if new_videos else "fetching",
+                        list_complete=False,
+                    )
 
                 if new_videos:
                     # 更新状态为下载中
@@ -873,6 +943,27 @@ async def _download_with_stats(
                         # 更新当前下载的视频
                         if task_id:
                             update_current_video(task_id, video_title)
+                        if ledger_on and aweme_id:
+                            # 阶段 1 旧下载器拿不到单文件字节进度，如实展示「正在下载第 X 个：标题」
+                            task_ledger.report_items_threadsafe(
+                                task_id,
+                                [
+                                    {
+                                        "aweme_id": str(aweme_id),
+                                        "title": video_title,
+                                        "status": task_ledger.ITEM_RUNNING,
+                                        "stage": "downloading",
+                                        "attempts_delta": 1,
+                                        "clear_error": True,
+                                        "reset_local_path": True,
+                                    }
+                                ],
+                                progress=_ledger_download_progress(
+                                    total_downloaded + total_skipped, all_videos_count, False, True
+                                ),
+                                msg=f"正在下载第 {all_videos_count - len(new_videos) + video_idx} 个：{video_title}",
+                                stage="downloading",
+                            )
 
                         error_msg: str | None = None
                         succeeded_on_retry = False
@@ -906,6 +997,24 @@ async def _download_with_stats(
                             logger.info(
                                 info(f"✓ ({video_idx}/{new_videos_total}) {_short_title(video_title)}{retried}")
                             )
+                            # 注意：此处只表示下载器声明成功；completed 必须等整理后核对落盘文件再写
+                            if ledger_on and aweme_id:
+                                task_ledger.report_items_threadsafe(
+                                    task_id,
+                                    [
+                                        {
+                                            "aweme_id": str(aweme_id),
+                                            "title": video_title,
+                                            "status": task_ledger.ITEM_PENDING,
+                                            "stage": "auditing",
+                                        }
+                                    ],
+                                    progress=_ledger_download_progress(
+                                        total_downloaded + total_skipped, all_videos_count, False, True
+                                    ),
+                                    msg=f"已下载 {total_downloaded} 个，待落盘核对：{_short_title(video_title)}",
+                                    stage="downloading",
+                                )
                         else:
                             total_failed += 1
                             page_failed += 1
@@ -917,6 +1026,25 @@ async def _download_with_stats(
                             )
                             if task_id:
                                 add_download_error(task_id, video_title, error_msg)
+                            if ledger_on and aweme_id:
+                                task_ledger.report_items_threadsafe(
+                                    task_id,
+                                    [
+                                        {
+                                            "aweme_id": str(aweme_id),
+                                            "title": video_title,
+                                            "status": task_ledger.ITEM_FAILED,
+                                            "stage": "downloading",
+                                            "error_msg": str(error_msg),
+                                            "error_type": "download_error",
+                                        }
+                                    ],
+                                    progress=_ledger_download_progress(
+                                        total_downloaded + total_skipped + total_failed, all_videos_count, False, True
+                                    ),
+                                    msg=f"下载失败：{_short_title(video_title)}",
+                                    stage="downloading",
+                                )
 
                     page_skipped = len(video_list) - len(new_videos) if skip_existing else 0
                     page_seconds = time.monotonic() - page_started
@@ -972,6 +1100,15 @@ async def _download_with_stats(
     # 更新状态为整理中
     if task_id:
         update_stage(task_id, Stage.AUDITING)
+    if ledger_on:
+        # 列表抓取结束：若达到 max_counts 提前 break 或抓取异常中断，均标记当前快照已停止增长
+        task_ledger.report_items_threadsafe(
+            task_id,
+            [],
+            msg=f"列表结束，共发现 {all_videos_count} 个，正在整理核对落盘文件...",
+            stage="auditing",
+            list_complete=True,
+        )
 
     # 整理文件
     logger.info(info("[整理] 重新组织文件..."))
@@ -1009,6 +1146,45 @@ async def _download_with_stats(
             logger.error(f"查询新文件路径失败: {e}")
     # 去重：同一个物理文件不应被转写多次
     new_files = list(dict.fromkeys(new_files))
+
+    if ledger_on and new_aweme_ids:
+        # 逐个 aweme_id 落盘核对：只有磁盘真实存在的文件才标 completed 并写 local_path；
+        # F2 声明成功但未落盘的静默失败如实标 failed，保证 completed 数与落盘文件数严格一致。
+        audit_entries = []
+        landed_count = 0
+        failed_lookup = 0
+        for aid in dict.fromkeys(str(a) for a in new_aweme_ids if a):
+            local_file = _lookup_ledger_downloaded_path(aid, downloads_path)
+            if local_file:
+                landed_count += 1
+                audit_entries.append(
+                    {
+                        "aweme_id": aid,
+                        "status": task_ledger.ITEM_COMPLETED,
+                        "stage": "auditing",
+                        "local_path": local_file,
+                        "clear_error": True,
+                    }
+                )
+            else:
+                failed_lookup += 1
+                audit_entries.append(
+                    {
+                        "aweme_id": aid,
+                        "status": task_ledger.ITEM_FAILED,
+                        "stage": "auditing",
+                        "error_msg": "下载器声明完成但未找到落盘文件（静默失败）",
+                        "error_type": "silent_fail",
+                    }
+                )
+        task_ledger.report_items_threadsafe(
+            task_id,
+            audit_entries,
+            progress=0.68,
+            msg=f"落盘核对完成：落盘 {landed_count} 个，未落盘 {failed_lookup} 个",
+            stage="auditing",
+            list_complete=True,
+        )
 
     # 静默失败检测：F2 可能在 create_download_tasks 阶段静默失败
     # （cookie 过期、风控、网络等），声明下载了 N 个但实际 0 个落盘
@@ -1142,11 +1318,15 @@ def download_by_url(
         return False
 
 
-async def download_aweme_by_url(url: str):
+async def download_aweme_by_url(url: str, task_id: str | None = None):
     """按单个视频 URL 精确下载一个视频"""
     from f2.apps.douyin.db import AsyncUserDB
     from f2.apps.douyin.handler import DouyinHandler
     from f2.apps.douyin.utils import AwemeIdFetcher
+
+    from media_tools.scheduler import ledger as task_ledger
+
+    ledger_on = bool(task_id) and task_ledger.is_ledger_enabled()
 
     print_header("下载单个视频")
     logger.info(info(f"视频 URL: {url}"))
@@ -1165,11 +1345,64 @@ async def download_aweme_by_url(url: str):
         aweme_id = await AwemeIdFetcher.get_aweme_id(url)
     except (RuntimeError, OSError, ValueError) as e:
         logger.info(error(f"解析视频 ID 失败: {e}"))
+        if ledger_on:
+            task_ledger.report_items_threadsafe(
+                task_id,
+                [
+                    {
+                        "aweme_id": url,
+                        "title": url,
+                        "status": task_ledger.ITEM_FAILED,
+                        "stage": "failed",
+                        "error_msg": f"解析视频 ID 失败: {e}",
+                        "error_type": "resolve_error",
+                    }
+                ],
+                msg=f"解析视频 ID 失败: {e}",
+                stage="downloading",
+                list_complete=True,
+            )
         return False
 
     if not aweme_id:
         logger.info(error("无法解析视频 ID"))
+        if ledger_on:
+            task_ledger.report_items_threadsafe(
+                task_id,
+                [
+                    {
+                        "aweme_id": url,
+                        "title": url,
+                        "status": task_ledger.ITEM_FAILED,
+                        "stage": "failed",
+                        "error_msg": "无法解析视频 ID",
+                        "error_type": "resolve_error",
+                    }
+                ],
+                msg="无法解析视频 ID",
+                stage="downloading",
+                list_complete=True,
+            )
         return False
+
+    # 用真实 aweme_id 替换可能用 URL 预置的条目 key（合并后删除临时键）
+    if ledger_on:
+        task_ledger.rekey_item_sync(task_id, url, str(aweme_id))
+        task_ledger.report_items_threadsafe(
+            task_id,
+            [
+                {
+                    "aweme_id": str(aweme_id),
+                    "title": str(aweme_id),
+                    "status": task_ledger.ITEM_RUNNING,
+                    "stage": "downloading",
+                    "clear_error": True,
+                }
+            ],
+            msg="正在下载单个视频...",
+            stage="downloading",
+            list_complete=True,
+        )
 
     handler = DouyinHandler(kwargs)
 
@@ -1177,6 +1410,23 @@ async def download_aweme_by_url(url: str):
         aweme_data = await handler.fetch_one_video(aweme_id)
     except (RuntimeError, OSError, ValueError) as e:
         logger.info(error(f"获取视频详情失败: {e}"))
+        if ledger_on:
+            task_ledger.report_items_threadsafe(
+                task_id,
+                [
+                    {
+                        "aweme_id": str(aweme_id),
+                        "title": str(aweme_id),
+                        "status": task_ledger.ITEM_FAILED,
+                        "stage": "failed",
+                        "error_msg": f"获取视频详情失败: {e}",
+                        "error_type": "fetch_error",
+                    }
+                ],
+                msg=f"获取视频详情失败: {e}",
+                stage="downloading",
+                list_complete=True,
+            )
         return False
 
     aweme_dict = aweme_data._to_dict()
@@ -1196,7 +1446,27 @@ async def download_aweme_by_url(url: str):
 
     _save_single_video_metadata(aweme_dict, nickname=nickname)
 
-    await handler.downloader.create_download_tasks(kwargs, aweme_dict, user_path)
+    try:
+        await handler.downloader.create_download_tasks(kwargs, aweme_dict, user_path)
+    except Exception as exc:
+        if ledger_on:
+            task_ledger.report_items_threadsafe(
+                task_id,
+                [
+                    {
+                        "aweme_id": str(aweme_id),
+                        "title": str(aweme_dict.get("desc") or aweme_id),
+                        "status": task_ledger.ITEM_FAILED,
+                        "stage": "failed",
+                        "error_msg": str(exc),
+                        "error_type": "download_error",
+                    }
+                ],
+                msg=f"下载失败：{exc}",
+                stage="downloading",
+                list_complete=True,
+            )
+        raise
 
     # 只整理当前博主的目录，避免动到其他并发同步任务的下载文件。
     folder_name = _reorganize_files(nickname or uid, uid)
@@ -1230,6 +1500,53 @@ async def download_aweme_by_url(url: str):
                     new_files.append(str(full_path))
     except (sqlite3.Error, OSError, RuntimeError) as e:
         logger.warning(f"查询单视频文件路径失败: {e}")
+
+    if ledger_on:
+        landed_path = _lookup_ledger_downloaded_path(str(aweme_id), downloads_path)
+        title_str = str(aweme_dict.get("desc") or aweme_id)
+        if landed_path:
+            task_ledger.report_items_threadsafe(
+                task_id,
+                [
+                    {
+                        "aweme_id": str(aweme_id),
+                        "title": title_str,
+                        "status": task_ledger.ITEM_COMPLETED,
+                        "stage": "completed",
+                        "local_path": landed_path,
+                        "clear_error": True,
+                    }
+                ],
+                msg=f"下载完成：{title_str}",
+                stage="completed",
+                list_complete=True,
+            )
+        else:
+            task_ledger.report_items_threadsafe(
+                task_id,
+                [
+                    {
+                        "aweme_id": str(aweme_id),
+                        "title": title_str,
+                        "status": task_ledger.ITEM_FAILED,
+                        "stage": "failed",
+                        "error_msg": "下载器声明完成但未找到落盘文件（静默失败）",
+                        "error_type": "silent_fail",
+                    }
+                ],
+                msg="下载声明完成但未找到落盘文件",
+                stage="auditing",
+                list_complete=True,
+            )
+            # 落盘口径纯净：未在磁盘核实到文件时不向上层谎报成功
+            return {
+                "success": False,
+                "error": "下载器声明完成但未找到落盘文件（静默失败）",
+                "uid": uid,
+                "nickname": nickname,
+                "aweme_id": aweme_id,
+                "new_files": [],
+            }
 
     logger.info(success(f"[完成] 单个视频下载成功: {aweme_id}"))
     return {
