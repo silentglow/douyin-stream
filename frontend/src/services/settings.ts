@@ -15,6 +15,11 @@ export const getSettings = async (signal?: AbortSignal): Promise<{
     youtube_proxy: string;
     bilibili_proxy: string;
     download_engine: string;
+    task_ledger_enabled?: boolean;
+    auto_pipeline_enabled?: boolean;
+    pipeline_max_concurrent_tasks?: number;
+    pipeline_download_concurrency?: number;
+    pipeline_transcribe_concurrency?: number;
   };
   status_summary: {
     qwen_ready: boolean;
@@ -153,6 +158,11 @@ export type GlobalSettingsPatch = {
   youtube_proxy?: string;
   bilibili_proxy?: string;
   download_engine?: string;
+  task_ledger_enabled?: boolean;
+  auto_pipeline_enabled?: boolean;
+  pipeline_max_concurrent_tasks?: number;
+  pipeline_download_concurrency?: number;
+  pipeline_transcribe_concurrency?: number;
 };
 
 export const updateGlobalSettings = async (

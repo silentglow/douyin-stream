@@ -22,10 +22,9 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: ensure DB schema is up to date (adds new columns to existing tables)
-    from media_tools.common.paths import get_db_path
     from media_tools.store.db import init_db
 
-    init_db(get_db_path())
+    init_db()
 
     from media_tools.store.db import ensure_fts_populated
 
@@ -36,6 +35,20 @@ async def lifespan(app: FastAPI):
     # 记录主 loop 引用，供 APScheduler 等线程通过 run_coroutine_threadsafe 派发协程回主 loop
     background.set_main_loop(asyncio.get_running_loop())
 
+    from media_tools.scheduler.pipeline_queue import get_pipeline_dispatcher
+
+    pipeline_dispatcher = get_pipeline_dispatcher()
+    recovered_ids: set[str] = set()
+    try:
+        from media_tools.core.config import is_auto_pipeline_enabled
+
+        if is_auto_pipeline_enabled():
+            from media_tools.scheduler.pipeline_queue import recover_startup_tasks
+
+            recovered_ids = recover_startup_tasks()
+    except (sqlite3.Error, OSError) as e:
+        logger.warning(f"startup pipeline recovery failed: {e}")
+
     # Kick off the transcript preview backfill in the background
     from media_tools.transcribe.preview_backfill import start_backfill_once
 
@@ -44,13 +57,11 @@ async def lifespan(app: FastAPI):
     # 启动时清理孤儿任务：服务重启后内存中的后台任务全部丢失，
     # 数据库里残留的 RUNNING/PENDING 任务实际上已经无人执行。
     try:
-        import sqlite3
-
         from media_tools.scheduler.ops import cleanup_stale_tasks
         from media_tools.store.db import get_db_connection
 
         with get_db_connection() as conn:
-            cleanup_stale_tasks(conn, is_startup=True)
+            cleanup_stale_tasks(conn, is_startup=True, skip_task_ids=recovered_ids)
             conn.commit()
     except (sqlite3.Error, OSError) as e:
         logger.warning(f"startup cleanup failed: {e}")
@@ -69,9 +80,12 @@ async def lifespan(app: FastAPI):
 
     # 后台清扫 WebSocket 半开连接（每 60s）
     sweeper_task = asyncio.create_task(stale_connection_sweeper(60))
+    pipeline_dispatcher.start()
 
     yield
     # Shutdown
+    background.mark_shutting_down()
+    await pipeline_dispatcher.stop()
     sweeper_task.cancel()
     with suppress(asyncio.CancelledError):
         await sweeper_task

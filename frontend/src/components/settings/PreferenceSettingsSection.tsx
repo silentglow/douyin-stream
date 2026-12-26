@@ -1,4 +1,4 @@
-import { Zap, Trash2, FileText, Globe, Download } from 'lucide-react';
+import { Zap, Trash2, FileText, Globe, Download, Layers } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
 import { cn } from '@/lib/utils';
 import { SettingsGroup, SettingsItem } from '@/components/settings/SettingsLayout';
@@ -12,6 +12,10 @@ interface PreferenceSettingsSectionProps {
   handleChangeExportFormat: (v: string) => void;
   downloadEngine: string;
   handleChangeDownloadEngine: (v: string) => void;
+  autoPipelineEnabled?: boolean;
+  handleToggleAutoPipeline?: (v: boolean) => void;
+  taskLedgerEnabled?: boolean;
+  handleToggleTaskLedger?: (v: boolean) => void;
   transcriptOutputDir: string;
   setTranscriptOutputDir: (v: string) => void;
   handleSaveTranscriptOutputDir: () => void;
@@ -32,6 +36,10 @@ export function PreferenceSettingsSection({
   handleChangeExportFormat,
   downloadEngine,
   handleChangeDownloadEngine,
+  autoPipelineEnabled = false,
+  handleToggleAutoPipeline = () => {},
+  taskLedgerEnabled = false,
+  handleToggleTaskLedger = () => {},
   transcriptOutputDir,
   setTranscriptOutputDir,
   handleSaveTranscriptOutputDir,
@@ -118,6 +126,18 @@ export function PreferenceSettingsSection({
           </div>
         </div>
       </SettingsItem>
+      <SettingsItem
+        icon={<Zap className="w-4 h-4 text-accent" />}
+        iconBg="bg-accent/10"
+        label="全自动流水线"
+        value={<Switch checked={autoPipelineEnabled} onCheckedChange={handleToggleAutoPipeline} />}
+      />
+      <SettingsItem
+        icon={<Layers className="w-4 h-4 text-accent" />}
+        iconBg="bg-accent/10"
+        label="任务进度账本"
+        value={<Switch checked={taskLedgerEnabled} onCheckedChange={handleToggleTaskLedger} />}
+      />
       <SettingsItem
         icon={<FileText className="w-4 h-4 text-ok" />}
         iconBg="bg-ok/10"

@@ -69,6 +69,8 @@ export function useSettings() {
   const [autoTranscribe, setAutoTranscribe] = useState(true);
   const [exportFormat, setExportFormat] = useState('md');
   const [downloadEngine, setDownloadEngine] = useState<'f2' | 'native'>('f2');
+  const [autoPipelineEnabled, setAutoPipelineEnabled] = useState(false);
+  const [taskLedgerEnabled, setTaskLedgerEnabled] = useState(false);
   const [transcriptOutputDir, setTranscriptOutputDir] = useState('');
   const [youtubeProxy, setYoutubeProxy] = useState('');
   const [bilibiliProxy, setBilibiliProxy] = useState('');
@@ -112,6 +114,8 @@ export function useSettings() {
     setAutoTranscribe(settings.global_settings.auto_transcribe);
     setExportFormat(settings.global_settings.export_format || 'md');
     setDownloadEngine(settings.global_settings.download_engine === 'native' ? 'native' : 'f2');
+    setAutoPipelineEnabled(Boolean(settings.global_settings.auto_pipeline_enabled));
+    setTaskLedgerEnabled(Boolean(settings.global_settings.task_ledger_enabled));
     setTranscriptOutputDir(settings.global_settings.transcript_output_dir || '');
     setYoutubeProxy(settings.global_settings.youtube_proxy || '');
     setBilibiliProxy(settings.global_settings.bilibili_proxy || '');
@@ -483,6 +487,30 @@ export function useSettings() {
     }
   }, [downloadEngine]);
 
+  const handleToggleAutoPipeline = useCallback(async (next: boolean) => {
+    const prev = autoPipelineEnabled;
+    setAutoPipelineEnabled(next);
+    try {
+      await updateGlobalSettings({ auto_pipeline_enabled: next });
+      toast.success(next ? '已开启全自动流水线' : '已关闭全自动流水线');
+    } catch {
+      setAutoPipelineEnabled(prev);
+      toast.error('切换全自动流水线失败');
+    }
+  }, [autoPipelineEnabled]);
+
+  const handleToggleTaskLedger = useCallback(async (next: boolean) => {
+    const prev = taskLedgerEnabled;
+    setTaskLedgerEnabled(next);
+    try {
+      await updateGlobalSettings({ task_ledger_enabled: next });
+      toast.success(next ? '已开启任务进度账本' : '已关闭任务进度账本');
+    } catch {
+      setTaskLedgerEnabled(prev);
+      toast.error('切换任务进度账本失败');
+    }
+  }, [taskLedgerEnabled]);
+
   const handleSaveTranscriptOutputDir = useCallback(async () => {
     try {
       await updateGlobalSettings({ transcript_output_dir: transcriptOutputDir });
@@ -602,6 +630,8 @@ export function useSettings() {
     exportFormat,
     setExportFormat,
     downloadEngine,
+    autoPipelineEnabled,
+    taskLedgerEnabled,
     transcriptOutputDir,
     setTranscriptOutputDir,
     youtubeProxy,
@@ -649,6 +679,8 @@ export function useSettings() {
     handleToggleAutoDelete,
     handleChangeExportFormat,
     handleChangeDownloadEngine,
+    handleToggleAutoPipeline,
+    handleToggleTaskLedger,
     handleSaveTranscriptOutputDir,
     handleSaveYoutubeProxy,
     handleSaveBilibiliProxy,

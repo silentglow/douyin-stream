@@ -1,6 +1,5 @@
 import { useState } from 'react';
-import { Trash2, Info, X, Clock } from 'lucide-react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { Trash2, Info, Clock } from 'lucide-react';
 import { useStore } from '@/store/useStore';
 import { toast } from 'sonner';
 import { cleanupMissingAssets } from '@/lib/api';
@@ -9,6 +8,7 @@ import { SettingsGroup, SettingsItem } from '@/components/settings/SettingsLayou
 import { AccountSettingsSection } from '@/components/settings/AccountSettingsSection';
 import { PreferenceSettingsSection } from '@/components/settings/PreferenceSettingsSection';
 import { ScheduleSettings } from '@/components/settings/ScheduleSettings';
+import { DeleteConfirmDialog } from '@/components/settings/DeleteConfirmDialog';
 
 export default function Settings() {
   const [editingRemarkDouyin, setEditingRemarkDouyin] = useState<{ id: string } | null>(null);
@@ -53,6 +53,8 @@ export default function Settings() {
     autoTranscribe,
     exportFormat,
     downloadEngine,
+    autoPipelineEnabled,
+    taskLedgerEnabled,
     transcriptOutputDir,
     setTranscriptOutputDir,
     youtubeProxy,
@@ -98,6 +100,8 @@ export default function Settings() {
     handleToggleAutoDelete,
     handleChangeExportFormat,
     handleChangeDownloadEngine,
+    handleToggleAutoPipeline,
+    handleToggleTaskLedger,
     handleSaveTranscriptOutputDir,
     handleSaveYoutubeProxy,
     handleSaveBilibiliProxy,
@@ -179,6 +183,10 @@ export default function Settings() {
           handleChangeExportFormat={handleChangeExportFormat}
           downloadEngine={downloadEngine}
           handleChangeDownloadEngine={handleChangeDownloadEngine}
+          autoPipelineEnabled={autoPipelineEnabled}
+          handleToggleAutoPipeline={handleToggleAutoPipeline}
+          taskLedgerEnabled={taskLedgerEnabled}
+          handleToggleTaskLedger={handleToggleTaskLedger}
           transcriptOutputDir={transcriptOutputDir}
           setTranscriptOutputDir={setTranscriptOutputDir}
           handleSaveTranscriptOutputDir={handleSaveTranscriptOutputDir}
@@ -243,57 +251,16 @@ export default function Settings() {
         </div>
       </div>
 
-      {/* Delete Confirm Dialog */}
-      <AnimatePresence>
-        {confirmDelete && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm"
-            onClick={() => setConfirmDelete(null)}
-          >
-            <motion.div
-              initial={{ scale: 0.92, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.92, opacity: 0 }}
-              transition={{ type: 'spring', stiffness: 400, damping: 30 }}
-              className="bg-surface rounded-xl p-6 w-full max-w-sm mx-4 shadow-xl border border-border-subtle"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-center justify-between mb-4">
-                <h3 className="text-lg font-semibold text-fg-primary">删除确认</h3>
-                <button onClick={() => setConfirmDelete(null)} className="p-1.5 rounded-lg hover:bg-black/[0.04] active:scale-[0.92] transition-colors">
-                  <X className="w-4 h-4 text-fg-muted" />
-                </button>
-              </div>
-              <p className="text-sm text-fg-muted mb-6">
-                确定要删除「{confirmDelete.name}」吗？此操作不可撤销。
-              </p>
-              <div className="flex gap-3">
-                <button
-                  onClick={() => setConfirmDelete(null)}
-                  className="flex-1 py-2.5 rounded-lg bg-sunken text-sm font-medium hover:bg-black/[0.04] transition-colors text-fg-primary"
-                >
-                  取消
-                </button>
-                <button
-                   onClick={() => {
-                    if (confirmDelete.type === 'douyin') handleDeleteDouyin(confirmDelete.id);
-                    else if (confirmDelete.type === 'bilibili') handleDeleteBilibili(confirmDelete.id);
-                    else if (confirmDelete.type === 'youtube') handleDeleteYoutube(confirmDelete.id);
-                    else if (confirmDelete.type === 'qwen') handleDeleteQwen(confirmDelete.id);
-                  }}
-                  className="flex-1 py-2.5 rounded-lg bg-err text-white text-sm font-medium hover:brightness-110 transition-all active:scale-[0.96]"
-                >
-                  删除
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <DeleteConfirmDialog
+        confirmDelete={confirmDelete}
+        onClose={() => setConfirmDelete(null)}
+        onDelete={(type, id) => {
+          if (type === 'douyin') handleDeleteDouyin(id);
+          else if (type === 'bilibili') handleDeleteBilibili(id);
+          else if (type === 'youtube') handleDeleteYoutube(id);
+          else if (type === 'qwen') handleDeleteQwen(id);
+        }}
+      />
     </div>
   );
 }

@@ -1,24 +1,31 @@
 from __future__ import annotations
 
-import contextlib
 import sqlite3
-import tempfile
 from pathlib import Path
+
+import pytest
 
 from media_tools.scheduler.ops import cleanup_stale_tasks
 from media_tools.scheduler.repository import TaskRepository
-from media_tools.store.db import init_db
+from media_tools.store import db as store_db
 
 
-def test_cleanup_stale_tasks_does_not_delete_media_assets() -> None:
-    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
-        db_path = Path(f.name)
+@pytest.fixture()
+def _isolated_task_history_db(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "history.db"
+    monkeypatch.setattr(store_db, "_db_path", str(db_path))
+    store_db.close_db_connection()
+    store_db.init_db(str(db_path))
+    yield db_path
+    store_db.close_db_connection()
+
+
+def test_cleanup_stale_tasks_does_not_delete_media_assets(_isolated_task_history_db: Path) -> None:
+    db_path = _isolated_task_history_db
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    now = "2026-04-27T00:00:00"
     try:
-        init_db(db_path)
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
-        now = "2026-04-27T00:00:00"
-
         conn.execute(
             """
             INSERT OR REPLACE INTO media_assets
@@ -60,6 +67,4 @@ def test_cleanup_stale_tasks_does_not_delete_media_assets() -> None:
         assert remaining_assets == 1
         assert remaining_fts == 1
     finally:
-        with contextlib.suppress(Exception):
-            conn.close()
-        db_path.unlink(missing_ok=True)
+        conn.close()
