@@ -41,6 +41,7 @@ from media_tools.download.native.gateway import (
     DouyinMetadataGateway,
     NativeAweme,
     TaskCancelledError,
+    safe_resolve_headers,
 )
 from media_tools.download.native.singleflight import (
     creator_singleflight,
@@ -271,20 +272,25 @@ async def _report_progress(
         return
 
     # ledger OFF 或无账本 task_id：通过 update_task_progress 推进度与实时文件行
-    files = [ctx.file_rows[k] for k in ctx.ordered_keys if k in ctx.file_rows][:100]
+    all_rows = [ctx.file_rows[k] for k in ctx.ordered_keys if k in ctx.file_rows]
+    files = all_rows[:100]
     subtasks = [
         {k: v for k, v in row.items() if k in ("title", "status", "stage", "error", "error_type", "video_path")}
         for row in files
         if row.get("status") != task_ledger.ITEM_PENDING
     ]
-    done_count = sum(1 for r in files if r.get("status") in (task_ledger.ITEM_COMPLETED, task_ledger.ITEM_SKIPPED))
-    running = next((r for r in files if r.get("status") == task_ledger.ITEM_RUNNING), None)
-    total_count = len(files)
+    done_count = sum(1 for r in all_rows if r.get("status") in (task_ledger.ITEM_COMPLETED, task_ledger.ITEM_SKIPPED))
+    running_key = next(
+        (k for k in ctx.ordered_keys if ctx.file_rows[k].get("status") == task_ledger.ITEM_RUNNING),
+        None,
+    )
+    running = ctx.file_rows[running_key] if running_key is not None else None
+    total_count = len(all_rows)
     dl_block: dict[str, Any] = {
         "done": done_count,
         "total": total_count or 1,
         "current_title": (running or {}).get("title", "") if running else "",
-        "current_index": (ctx.ordered_keys.index(_find_key_by_title(ctx, running)) + 1) if running else done_count,
+        "current_index": (ctx.ordered_keys.index(running_key) + 1) if running_key is not None else done_count,
     }
     if running:
         if running.get("current_progress") is not None:
@@ -316,15 +322,6 @@ async def _report_progress(
         )
     elif ctx.progress_callback is not None:
         await _invoke_callback(ctx.progress_callback, value, msg, stage_for_progress, pipeline_progress)
-
-
-def _find_key_by_title(ctx: _DownloadContext, row: dict[str, Any]) -> str:
-    title = row.get("title")
-    for k in ctx.ordered_keys:
-        r = ctx.file_rows.get(k) or {}
-        if r.get("title") == title:
-            return k
-    return ""
 
 
 async def _invoke_callback(cb: ProgressCallback, *args: Any) -> None:
@@ -730,12 +727,13 @@ async def _emit_outer_progress(
     elif ctx.task_id:
         from media_tools.scheduler.ops import update_task_progress
 
-        files = [ctx.file_rows[k] for k in ctx.ordered_keys if k in ctx.file_rows][:100]
-        dl_done = sum(1 for r in files if r.get("status") in (task_ledger.ITEM_COMPLETED, task_ledger.ITEM_SKIPPED))
+        all_rows = [ctx.file_rows[k] for k in ctx.ordered_keys if k in ctx.file_rows]
+        files = all_rows[:100]
+        dl_done = sum(1 for r in all_rows if r.get("status") in (task_ledger.ITEM_COMPLETED, task_ledger.ITEM_SKIPPED))
         pp: dict[str, Any] = {
             "native": True,
             "stage": stage_label,
-            "download": {"done": dl_done, "total": len(files) or 1},
+            "download": {"done": dl_done, "total": len(all_rows) or 1},
             "files": files,
         }
         await update_task_progress(
@@ -772,6 +770,7 @@ async def native_download_user(
     connect_timeout: float = 10.0,
     expected_url_for_rekey: str | None = None,
     api_base_url: str | None = None,
+    advance_watermark: bool = True,
 ) -> dict[str, Any]:
     """原生下载博主主页作品（直落 ``downloads_path/<nickname>/``，不做跨目录搬运）。
 
@@ -822,9 +821,8 @@ async def native_download_user(
                 init_download_progress(task_id, total=max_counts or 0, stage=Stage.FETCHING)
                 update_stage(task_id, Stage.FETCHING)
 
-            # 预置 URL 行清理由主页展开后的真实 aweme_id 行替代
+            # 预置 URL 行清理由主页展开后的真实 aweme_id 行替代（致命拉取失败时保留并标记失败）
             seed_url = expected_url_for_rekey or target
-            _drop_seed_url_item(task_id, seed_url, ctx)
 
             await _emit_outer_progress(ctx, 0.0, "正在获取视频列表...", "fetching")
             if ledger_on and task_id:
@@ -897,13 +895,22 @@ async def native_download_user(
                     with contextlib.suppress(KeyError, RuntimeError):
                         add_download_error(task_id, nickname or fallback_id, fetch_error)
                     update_stage(task_id, Stage.FAILED)
-                _set_file_row(ctx, "__fetch_error__", title=nickname or fallback_id, status=task_ledger.ITEM_FAILED, error=fetch_error)
+                _set_file_row(ctx, seed_url, title=nickname or fallback_id, status=task_ledger.ITEM_FAILED, error=fetch_error)
                 await _report_progress(
                     ctx,
                     1.0,
                     f"获取视频列表失败：{fetch_error[:40]}",
                     ledger_stage="failed",
-                    ledger_entries=[],
+                    ledger_entries=[
+                        {
+                            "aweme_id": seed_url,
+                            "title": nickname or fallback_id,
+                            "status": task_ledger.ITEM_FAILED,
+                            "stage": "failed",
+                            "error_type": "fetch_error",
+                            "error_msg": fetch_error,
+                        }
+                    ],
                     list_complete=False,
                     force=True,
                 )
@@ -919,6 +926,8 @@ async def native_download_user(
                     "failed_count": 0,
                     "discovered_count": 0,
                 }
+
+            _drop_seed_url_item(task_id, seed_url, ctx)
 
             # 本地已有/DB 已下载判定（在锁内、列表拿到后统一做）
             from media_tools.platform.douyin import _load_db_downloaded_aweme_ids
@@ -1049,8 +1058,9 @@ async def native_download_user(
                 not is_task_stopped(task_id)
                 and not list_error
                 and failed_count == 0
+                and fetch_res.list_complete
             )
-            if can_advance_watermark and uid:
+            if can_advance_watermark and advance_watermark and uid:
                 _update_last_fetch_time(uid, nickname or folder_name)
 
             if task_id:
@@ -1081,6 +1091,7 @@ async def native_download_user(
                 "failed_count": failed_count,
                 "failed_files": failed_errors,
                 "discovered_count": total_discovered,
+                "list_complete": bool(fetch_res.list_complete),
                 "cancelled": False,
             }
     except (asyncio.CancelledError, TaskCancelledError):
@@ -1118,6 +1129,7 @@ async def native_download_aweme(
     read_timeout: float = 30.0,
     connect_timeout: float = 10.0,
     api_base_url: str | None = None,
+    expected_url_for_rekey: str | None = None,
 ) -> dict[str, Any]:
     """原生下载单个抖音视频（/video/xxx 或 /note/xxx）。
 
@@ -1145,18 +1157,20 @@ async def native_download_aweme(
     gw = gateway or _make_gateway(client, api_base_url=api_base_url)
     if gw._client is None:
         gw._client = client
+    seed_key = (expected_url_for_rekey or url).strip() or url
 
     try:
 
         aweme_id = await gw.resolve_aweme_id(url, task_id=task_id)
         if not aweme_id:
-            _drop_seed_url_item(task_id, url, ctx)
+            if seed_key != url:
+                _drop_seed_url_item(task_id, url, ctx)
             if ctx.ledger_on and task_id:
                 snap = task_ledger.upsert_items_sync(
                     task_id,
                     [
                         {
-                            "aweme_id": url,
+                            "aweme_id": seed_key,
                             "title": url,
                             "status": task_ledger.ITEM_FAILED,
                             "stage": "failed",
@@ -1173,7 +1187,7 @@ async def native_download_aweme(
                     await task_ledger.broadcast_serialized(snap)
             return {"success": False, "error": f"无法从链接解析作品 ID: {url}", "uid": "", "nickname": "", "aweme_id": "", "new_files": []}
 
-        _rekey_item(task_id, url, aweme_id, ctx)
+        _rekey_item(task_id, seed_key, aweme_id, ctx)
         if task_id:
             init_download_progress(task_id, total=1, stage=Stage.FETCHING)
             set_total_count(task_id, 1)
@@ -1259,26 +1273,34 @@ async def native_download_aweme(
                 if existing is not None:
                     _record_asset_on_landed(aw, uid, nickname, folder_name, existing)
                     # 单作品下载不推博主 last_fetch_time（否则增量同步会漏掉该作品之前的未下载作品）
-                    if ctx.ledger_on and task_id:
-                        snap = task_ledger.upsert_items_sync(
-                            task_id,
-                            [
-                                {
-                                    "aweme_id": aweme_id,
-                                    "title": aw.desc or aweme_id,
-                                    "status": task_ledger.ITEM_SKIPPED,
-                                    "stage": "downloading",
-                                    "local_path": str(existing),
-                                    "clear_error": True,
-                                }
-                            ],
-                            progress=ctx.progress_end,
-                            msg="本地已有该作品，跳过下载",
-                            stage="downloading",
-                            list_complete=True,
-                        )
-                        if snap is not None:
-                            await task_ledger.broadcast_serialized(snap)
+                    _set_file_row(
+                        ctx,
+                        aweme_id,
+                        title=aw.desc or aweme_id,
+                        status=task_ledger.ITEM_SKIPPED,
+                        stage="本地已有，跳过",
+                        local_path=str(existing),
+                    )
+                    if task_id:
+                        cr_increment_skipped(task_id, aw.desc or aweme_id)
+                    await _report_progress(
+                        ctx,
+                        1.0,
+                        "本地已有该作品，跳过下载",
+                        ledger_stage="downloading",
+                        ledger_entries=[
+                            {
+                                "aweme_id": aweme_id,
+                                "title": aw.desc or aweme_id,
+                                "status": task_ledger.ITEM_SKIPPED,
+                                "stage": "downloading",
+                                "local_path": str(existing),
+                                "clear_error": True,
+                            }
+                        ],
+                        list_complete=True,
+                        force=True,
+                    )
                     return {
                         "success": True,
                         "uid": uid,
@@ -1354,6 +1376,7 @@ async def native_download_by_url(
     read_timeout: float = 30.0,
     connect_timeout: float = 10.0,
     api_base_url: str | None = None,
+    advance_watermark: bool = True,
 ) -> dict[str, Any]:
     """统一 URL 入口：识别单作品链接或博主主页/短链，全程主 loop 原生 async 执行。"""
     del disable_auto_transcribe  # native 本身从不内嵌自动转写，转写由外层 worker 统一触发
@@ -1379,11 +1402,14 @@ async def native_download_by_url(
         "connect_timeout": connect_timeout,
         "api_base_url": api_base_url,
     }
+    user_common = {**common, "advance_watermark": advance_watermark}
 
     try:
         # 直链判断
         if _re.search(r"/(?:video|note)/\d+", text):
-            return await native_download_aweme(text, skip_existing=skip_existing, **common)
+            return await native_download_aweme(
+                text, skip_existing=skip_existing, expected_url_for_rekey=text, **common
+            )
         m_user = _re.search(r"user/([^/?#\s]+)", text)
         if m_user and m_user.group(1).lower() not in ("self", "me"):
             return await native_download_user(
@@ -1395,7 +1421,7 @@ async def native_download_by_url(
                 page_interval=page_interval,
                 page_size=page_size,
                 expected_url_for_rekey=text,
-                **common,
+                **user_common,
             )
 
         # 短链/分享文本：跟随重定向一次判断最终落地类型
@@ -1406,20 +1432,46 @@ async def native_download_by_url(
                 resolved_url = m_http.group(0)
         try:
             _raise_if_stopped_local(task_id)
-            resp = await client.get(resolved_url, follow_redirects=True)
+            resp = await client.get(
+                resolved_url, follow_redirects=True, headers=safe_resolve_headers(resolved_url)
+            )
             final_url = str(resp.url)
         except (asyncio.CancelledError, TaskCancelledError):
             raise
         except httpx.HTTPError as exc:
+            msg = f"链接重定向解析失败: {exc}"
+            ledger_on = bool(task_id) and task_ledger.is_ledger_enabled()
+            if ledger_on and task_id:
+                snap = task_ledger.upsert_items_sync(
+                    task_id,
+                    [
+                        {
+                            "aweme_id": text,
+                            "title": text,
+                            "status": task_ledger.ITEM_FAILED,
+                            "stage": "failed",
+                            "error_type": "resolve_error",
+                            "error_msg": msg,
+                        }
+                    ],
+                    progress=progress_end,
+                    msg=msg,
+                    stage="downloading",
+                    list_complete=True,
+                )
+                if snap is not None:
+                    await task_ledger.broadcast_serialized(snap)
             return {
                 "success": False,
-                "error": f"链接重定向解析失败: {exc}",
+                "error": msg,
                 "new_files": [],
             }
 
         _raise_if_stopped_local(task_id)
         if _re.search(r"/(?:video|note)/\d+", final_url) or _re.search(r"[?&](?:aweme_id|group_id|item_id)=\d+", final_url):
-            return await native_download_aweme(final_url, skip_existing=skip_existing, **common)
+            return await native_download_aweme(
+                final_url, skip_existing=skip_existing, expected_url_for_rekey=text, **common
+            )
         if "user/" in final_url:
             return await native_download_user(
                 final_url,
@@ -1430,7 +1482,7 @@ async def native_download_by_url(
                 page_interval=page_interval,
                 page_size=page_size,
                 expected_url_for_rekey=text,
-                **common,
+                **user_common,
             )
         # 回退按主页逻辑尝试（由 gateway 自行解析 sec_uid）
         return await native_download_user(
@@ -1442,7 +1494,7 @@ async def native_download_by_url(
             page_interval=page_interval,
             page_size=page_size,
             expected_url_for_rekey=text,
-            **common,
+            **user_common,
         )
     except (asyncio.CancelledError, TaskCancelledError):
         raise asyncio.CancelledError

@@ -714,20 +714,46 @@ async def run_pipeline_for_user(
     else:
         new_files = []
 
+    raw_dl_dict = (
+        dl_result.raw
+        if hasattr(dl_result, "raw") and isinstance(dl_result.raw, dict)
+        else (dl_result if isinstance(dl_result, dict) else {})
+    )
+    native_dl_failed = int(raw_dl_dict.get("failed_count") or 0) if native_douyin else 0
+    dl_failed_effective = max(native_dl_failed, 1 if (native_douyin and dl_error) else 0)
+    dl_subtasks: list[dict[str, Any]] = []
+    if dl_failed_effective > 0:
+        for ferr in raw_dl_dict.get("failed_files") or []:
+            aid, _, msg_part = str(ferr).partition(": ")
+            dl_subtasks.append({"title": aid, "status": "failed", "error": msg_part or dl_error or "下载失败"})
+        if not dl_subtasks:
+            dl_subtasks.append({"title": url, "status": "failed", "error": dl_error or f"下载失败 {dl_failed_effective} 个作品"})
+        if len(dl_subtasks) > dl_failed_effective:
+            dl_subtasks = dl_subtasks[:dl_failed_effective]
+        else:
+            while len(dl_subtasks) < dl_failed_effective:
+                dl_subtasks.append({"title": f"{url}#{len(dl_subtasks) + 1}", "status": "failed", "error": dl_error or "下载失败"})
+
     # 没有新下载的视频时，尝试查找已存在的本地视频（重试场景）
-    if not new_files:
+    if not new_files and not (native_douyin and dl_error):
         new_files = _find_existing_videos_for_pipeline(url, platform)
 
     if not new_files:
         if dl_error:
             await call_progress(update_progress_fn, 0.1, f"下载失败: {dl_error}", stage="failed")
-            return {"success_count": 0, "failed_count": 0, "error": dl_error}
+            f_cnt = max(dl_failed_effective, 1) if native_douyin else 0
+            out: dict[str, Any] = {"success_count": 0, "failed_count": f_cnt, "error": dl_error}
+            if f_cnt > 0:
+                out["total"] = f_cnt
+                out["subtasks"] = dl_subtasks or [{"title": url, "status": "failed", "error": dl_error}]
+            return out
         await call_progress(update_progress_fn, 1.0, "没有下载到新视频", stage="done")
         return {"success_count": 0, "failed_count": 0}
 
+    tr_base = (0.68 if task_ledger.is_ledger_enabled() else 0.4) if native_douyin else 0.4
     await call_progress(
         update_progress_fn,
-        0.4,
+        tr_base,
         f"下载完成，准备转写 {len(new_files)} 个视频...",
         stage="transcribe",
         pipeline_progress={"download": {"done": len(new_files), "total": len(new_files)}},
@@ -737,13 +763,11 @@ async def run_pipeline_for_user(
     config = load_pipeline_config()
     orchestrator = create_orchestrator(config)
 
-    total = len(new_files)
-
     # 使用批量并发转写
     # _fire_progress 在 transcribe_with_retry 内按单视频语义上报 (current=0/1, total=1)，
     # 但前端需要批量进度。闭包内自己维护 done 计数，按 "current==1 and total==1"
     # 识别单个视频完成，从而把进度平滑推进到 0.4→1.0。
-    orchestrator.on_progress = _build_progress_callback(update_progress_fn, 0.4, total_files=len(new_files))
+    orchestrator.on_progress = _build_progress_callback(update_progress_fn, tr_base, total_files=len(new_files))
 
     # 转换为 Path 对象
     video_paths = [Path(f) for f in new_files]
@@ -753,6 +777,7 @@ async def run_pipeline_for_user(
 
     success_count = report.success
     failed_count = report.failed
+    total_dl_tr_failed = failed_count + (dl_failed_effective if native_douyin else 0)
     export_file = _extract_export_file(report)
     successful_paths = _extract_successful_paths(report)
 
@@ -760,14 +785,14 @@ async def run_pipeline_for_user(
     if delete_after:
         _delete_transcribed_videos(video_paths, successful_paths)
 
-    await call_progress(update_progress_fn, 1.0, f"流水线完成: 成功 {success_count}, 失败 {failed_count}", stage="done")
+    await call_progress(update_progress_fn, 1.0, f"流水线完成: 成功 {success_count}, 失败 {total_dl_tr_failed}", stage="done")
 
-    subtasks = _build_subtasks(video_paths, report)
+    subtasks = (dl_subtasks if native_douyin else []) + _build_subtasks(video_paths, report)
 
     return {
         "success_count": success_count,
-        "failed_count": failed_count,
-        "total": total,
+        "failed_count": total_dl_tr_failed,
+        "total": success_count + total_dl_tr_failed,
         "subtasks": subtasks,
         **({"export_file": export_file} if export_file else {}),
     }
@@ -779,6 +804,7 @@ async def run_batch_pipeline(
     from media_tools.core.config import get_download_engine, load_pipeline_config
     from media_tools.download.service import download_by_url as download_router
     from media_tools.download.service import download_by_url_async, resolve_platform
+    from media_tools.scheduler import ledger as task_ledger
     from media_tools.transcribe.service import create_orchestrator
 
     total = len(video_urls)
@@ -786,35 +812,77 @@ async def run_batch_pipeline(
         return {"success_count": 0, "failed_count": 0}
 
     new_files = []
+    dl_failed_count = 0
+    dl_subtasks: list[dict[str, Any]] = []
+    had_native = False
+    batch_base = 0.4
 
     # Download phase
     for i, url in enumerate(video_urls):
         native_one = resolve_platform(url) == "douyin" and get_download_engine() == "native"
+        had_native = had_native or native_one
         if not native_one:
             await call_progress(
                 update_progress_fn, 0.4 * (i / total), f"正在下载 ({i + 1}/{total})", stage="download"
             )
         try:
             if native_one:
+                batch_base = 0.68 if task_ledger.is_ledger_enabled() else 0.4
+                cur_start = batch_base * (i / total)
+                next_end = batch_base * ((i + 1) / total)
                 dl_result = await download_by_url_async(
                     url,
                     max_counts=1,
                     disable_auto_transcribe=True,
                     skip_existing=True,
                     task_id=task_id,
-                    progress_start=0.4 * (i / total),
-                    progress_end=0.4 * ((i + 1) / total),
+                    progress_start=cur_start,
+                    progress_end=next_end,
                     task_type="pipeline",
                 )
             else:
                 dl_result = await asyncio.wait_for(
-                asyncio.to_thread(download_router, url, 1, True, True, task_id),
-                timeout=300,
-            )
+                    asyncio.to_thread(download_router, url, 1, True, True, task_id),
+                    timeout=300,
+                )
         except TimeoutError:
             if native_one:
-                raise
+                dl_failed_count += 1
+                dl_subtasks.append({"title": url, "status": "failed", "error": "下载超时"})
+                continue
             logger.error(f"批量下载超时: {url}")
+            continue
+        except (OSError, RuntimeError, ValueError) as exc:
+            if native_one:
+                dl_failed_count += 1
+                dl_subtasks.append({"title": url, "status": "failed", "error": str(exc) or "下载失败"})
+                continue
+            raise
+        if native_one:
+            raw_one = (
+                dl_result.raw
+                if hasattr(dl_result, "raw") and isinstance(dl_result.raw, dict)
+                else (dl_result if isinstance(dl_result, dict) else {})
+            )
+            got_files = list(dl_result.new_files or []) if hasattr(dl_result, "new_files") else list(dl_result.get("new_files") or [])
+            new_files.extend(got_files)
+            ok_one = dl_result.success if hasattr(dl_result, "success") else bool(dl_result.get("success"))
+            err_one = str(getattr(dl_result, "error", "") or (dl_result.get("error") if isinstance(dl_result, dict) else "") or "下载失败")
+            item_failed = int(raw_one.get("failed_count") or 0)
+            if not ok_one and item_failed == 0:
+                item_failed = 1
+            if item_failed > 0:
+                dl_failed_count += item_failed
+                url_subtasks: list[dict[str, Any]] = []
+                for ferr in raw_one.get("failed_files") or []:
+                    aid, _, msg_part = str(ferr).partition(": ")
+                    url_subtasks.append({"title": aid, "status": "failed", "error": msg_part or err_one})
+                if not url_subtasks:
+                    url_subtasks.append({"title": url, "status": "failed", "error": err_one})
+                url_subtasks = url_subtasks[:item_failed]
+                while len(url_subtasks) < item_failed:
+                    url_subtasks.append({"title": f"{url}#{len(url_subtasks) + 1}", "status": "failed", "error": err_one})
+                dl_subtasks.extend(url_subtasks)
             continue
         if hasattr(dl_result, "new_files") and dl_result.new_files:
             new_files.extend(dl_result.new_files)
@@ -822,22 +890,31 @@ async def run_batch_pipeline(
             new_files.extend(dl_result["new_files"])
 
     if not new_files:
+        if had_native:
+            return {
+                "success_count": 0,
+                "failed_count": dl_failed_count,
+                "total": dl_failed_count,
+                "subtasks": dl_subtasks,
+            }
         return {"success_count": 0, "failed_count": total}
 
     # Transcribe phase (并发批量转写)
     config = load_pipeline_config()
     orchestrator = create_orchestrator(config)
+    tr_base = batch_base if had_native else 0.4
 
     # 使用批量并发转写
     # 与 run_pipeline_for_user 同理：_fire_progress 按单视频语义上报，
     # 闭包内维护 done 计数，把进度平滑推进。
-    orchestrator.on_progress = _build_progress_callback(update_progress_fn, 0.4, total_files=len(new_files))
+    orchestrator.on_progress = _build_progress_callback(update_progress_fn, tr_base, total_files=len(new_files))
 
     video_paths = [Path(f) for f in new_files]
     report = await orchestrator.transcribe_batch(video_paths, resume=False)
 
     success_count = report.success
     failed_count = report.failed
+    total_failed = failed_count + dl_failed_count
     export_file = _extract_export_file(report)
     successful_paths = _extract_successful_paths(report)
 
@@ -846,15 +923,15 @@ async def run_batch_pipeline(
         _delete_transcribed_videos(video_paths, successful_paths)
 
     await call_progress(
-        update_progress_fn, 1.0, f"批量流水线完成: 成功 {success_count}, 失败 {failed_count}", stage="done"
+        update_progress_fn, 1.0, f"批量流水线完成: 成功 {success_count}, 失败 {total_failed}", stage="done"
     )
 
-    subtasks = _build_subtasks(video_paths, report)
+    subtasks = dl_subtasks + _build_subtasks(video_paths, report)
 
     return {
         "success_count": success_count,
-        "failed_count": failed_count,
-        "total": len(video_paths),
+        "failed_count": total_failed,
+        "total": success_count + total_failed,
         "subtasks": subtasks,
         **({"export_file": export_file} if export_file else {}),
     }
@@ -863,11 +940,9 @@ async def run_batch_pipeline(
 async def run_download_only(video_urls: list[str], update_progress_fn, task_id: str | None = None):
     """仅下载视频，不转写"""
     from media_tools.core.config import get_download_engine
-    from media_tools.douyin.core.config_mgr import get_config as _get_douyin_config
     from media_tools.download.service import DownloadResult, download_by_url_async, resolve_platform
     from media_tools.download.service import download_by_url as download_router
     from media_tools.scheduler import ledger as task_ledger
-    from media_tools.store.db import resolve_safe_path
 
     total = len(video_urls)
     if total == 0:
@@ -875,6 +950,8 @@ async def run_download_only(video_urls: list[str], update_progress_fn, task_id: 
 
     success_count = 0
     failed_count = 0
+    skipped_count = 0
+    had_native = False
     subtasks: list[dict] = []
     ledger_on = bool(task_id) and task_ledger.is_ledger_enabled()
 
@@ -884,6 +961,7 @@ async def run_download_only(video_urls: list[str], update_progress_fn, task_id: 
 
     for i, url in enumerate(video_urls):
         native_one = resolve_platform(url) == "douyin" and get_download_engine() == "native"
+        had_native = had_native or native_one
         cur_p = (0.68 * (i / total)) if (ledger_on or native_one) else (i / total)
         if not native_one:
             await call_progress(
@@ -942,10 +1020,14 @@ async def run_download_only(video_urls: list[str], update_progress_fn, task_id: 
                     else list(result.get("skipped_files") or [])
                 )
                 item_failed = int(raw_dict.get("failed_count") or 0)
-                item_ok = len(raw_files) + len(skipped_files)
                 err_text = (
                     (result.error if isinstance(result, DownloadResult) else str(result.get("error") or "")) or "下载失败"
                 )
+                if not ok and item_failed == 0 and not raw_files:
+                    item_failed = 1
+                item_ok = len(raw_files)
+                item_sk = len(skipped_files)
+
                 def _append_skipped(path_or_id: str) -> None:
                     text = str(path_or_id)
                     entry: dict = {"title": Path(text).stem if "/" in text else text, "status": "skipped"}
@@ -970,12 +1052,9 @@ async def run_download_only(video_urls: list[str], update_progress_fn, task_id: 
                 if len(failed_files) < item_failed:
                     for extra in range(item_failed - len(failed_files)):
                         subtasks.append({"title": f"{url}#{extra + 1}", "status": "failed", "error": err_text})
-                if item_ok == 0 and item_failed == 0:
-                    failed_count += 1
-                    subtasks.append({"title": url, "status": "failed", "error": err_text})
-                else:
-                    success_count += item_ok
-                    failed_count += item_failed
+                success_count += item_ok
+                skipped_count += item_sk
+                failed_count += item_failed
             elif ok:
                 success_count += 1
                 subtasks.append({"title": url, "status": "completed"})
@@ -1037,6 +1116,7 @@ async def run_download_only(video_urls: list[str], update_progress_fn, task_id: 
     return {
         "success_count": success_count,
         "failed_count": failed_count,
-        "total": total,
+        "total": (success_count + failed_count + skipped_count) if had_native else total,
+        "skipped_count": skipped_count,
         "subtasks": subtasks,
     }

@@ -56,7 +56,7 @@ class FullSyncWorker(BaseWorker):
 
             if get_download_engine() == "native":
                 # native 全程在当前 loop 原生 await：取消（CancelledError / 停止标志）绝不进入 finally 写进度，
-                # 水位由 native 内核在完整成功时按 UTC CURRENT_TIMESTAMP 推进，这里不重复写本地时间格式。
+                # 水位由 native 内核在列表完整且 0 失败时按 UTC CURRENT_TIMESTAMP 推进，这里不重复写本地时间格式。
                 from media_tools.download.native.service import native_download_by_url
 
                 sec_user_id = user.get("sec_user_id") or ""
@@ -86,7 +86,7 @@ class FullSyncWorker(BaseWorker):
                         f"{name} 同步失败: {exc}",
                     )
                 else:
-                    if isinstance(result, dict) and result.get("success") and not result.get("failed_count"):
+                    if isinstance(result, dict) and result.get("success"):
                         creator_success += 1
                         new_video_count += len(result.get("new_files") or [])
                     else:

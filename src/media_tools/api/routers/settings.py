@@ -372,6 +372,11 @@ def update_global_settings(req: GlobalSettingsRequest):
             and req.download_engine is None
         ):
             raise HTTPException(status_code=400, detail="No fields to update")
+        engine: str | None = None
+        if req.download_engine is not None:
+            engine = req.download_engine.strip().lower()
+            if engine not in ("f2", "native"):
+                raise HTTPException(status_code=400, detail="download_engine must be one of: f2, native")
         if req.concurrency is not None:
             if req.concurrency < 1 or req.concurrency > 100:
                 raise HTTPException(status_code=400, detail="concurrency 必须在 1-100 之间")
@@ -401,10 +406,7 @@ def update_global_settings(req: GlobalSettingsRequest):
             set_runtime_setting("youtube_proxy", req.youtube_proxy.strip())
         if req.bilibili_proxy is not None:
             set_runtime_setting("bilibili_proxy", req.bilibili_proxy.strip())
-        if req.download_engine is not None:
-            engine = req.download_engine.strip().lower()
-            if engine not in ("f2", "native"):
-                raise HTTPException(status_code=400, detail="download_engine must be one of: f2, native")
+        if engine is not None:
             set_runtime_setting("download_engine", engine)
         return {"status": "success"}
     except HTTPException:

@@ -32,6 +32,14 @@ _DEFAULT_UA = (
 PageFetcher = Callable[[str], Awaitable[dict[str, Any]]]
 
 
+def safe_resolve_headers(url: str) -> dict[str, str] | None:
+    """非抖音域名的跳转解析禁止携带 Cookie，防止会话凭据外泄。"""
+    host = (urlsplit(url).hostname or "").lower()
+    if host == "douyin.com" or host.endswith(".douyin.com") or host.endswith(".iesdouyin.com"):
+        return None
+    return {"Cookie": ""}
+
+
 class TaskCancelledError(Exception):
     """内部协作取消信号（仅在检测到任务取消事件时抛出，最终由编排层统一转 CancelledError）。"""
 
@@ -310,11 +318,11 @@ class DouyinMetadataGateway:
             for a in aweme_list:
                 create_time_sec = _to_int(a.get("create_time"), 0)
                 create_ms = create_time_sec * 1000
-                if start_ms > 0 and create_ms < start_ms:
+                if start_ms > 0 and create_time_sec > 0 and create_ms < start_ms:
                     # 列表按时间倒序：一旦早于下界即到达目标范围边界，停止本页后续更旧作品与翻页
                     reached_before_start = True
                     break
-                if end_ms > 0 and create_ms > end_ms:
+                if end_ms > 0 and create_time_sec > 0 and create_ms > end_ms:
                     continue
                 raw_aid = str(a.get("aweme_id") or "").strip()
                 if raw_aid and raw_aid not in seen_raw_ids:
@@ -345,16 +353,16 @@ class DouyinMetadataGateway:
 
             # has_more=1 但本页原始为空：抖音偶发空页时防御性停止，避免死循环
             if not aweme_list:
-                result.list_complete = True
+                result.list_complete = False
                 break
 
             next_cursor = _to_int(data.get("max_cursor"), 0)
             if next_cursor <= 0:
-                result.list_complete = True
+                result.list_complete = False
                 break
             if next_cursor in seen_cursors:
                 # 游标未推进，防死循环
-                result.list_complete = True
+                result.list_complete = False
                 break
             if start_ms > 0 and next_cursor < start_ms:
                 # 下一页游标已早于时间下界
@@ -393,7 +401,7 @@ class DouyinMetadataGateway:
         if self._client is None:
             await self.__aenter__()
         assert self._client is not None
-        resp = await self._client.get(text)
+        resp = await self._client.get(text, headers=safe_resolve_headers(text))
         _raise_if_cancelled(task_id)
         final_url = str(resp.url)
         sec = _extract_sec_uid_from_url(final_url) or _extract_sec_uid_from_query(resp.text[:50000])
@@ -412,7 +420,7 @@ class DouyinMetadataGateway:
         if self._client is None:
             await self.__aenter__()
         assert self._client is not None
-        resp = await self._client.get(text)
+        resp = await self._client.get(text, headers=safe_resolve_headers(text))
         _raise_if_cancelled(task_id)
         final_url = str(resp.url)
         m2 = re.search(r"(?:video|note)/(\d+)", final_url)

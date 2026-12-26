@@ -23,13 +23,16 @@ class DownloadWorker(BaseWorker):
         )
         s_count = int(result.get("success_count", 0) or 0)
         f_count = int(result.get("failed_count", 0) or 0)
-        total = int(result.get("total", s_count + f_count) or (s_count + f_count))
+        sk_count = int(result.get("skipped_count", 0) or 0)
+        total = max(int(result.get("total", 0) or 0), s_count + f_count + sk_count)
         subtasks = result.get("subtasks") or None
-        result_summary = {"success": s_count, "failed": f_count, "skipped": 0, "total": total}
+        result_summary = {"success": s_count, "failed": f_count, "skipped": sk_count, "total": total}
         msg = f"下载完成：成功 {s_count} 个，失败 {f_count} 个"
+        if sk_count:
+            msg = f"{msg}，跳过 {sk_count} 个"
         if f_count == 0:
             await self.finalize_success(msg, result_summary=result_summary, subtasks=subtasks)
-        elif s_count > 0:
+        elif s_count > 0 or sk_count > 0:
             await self.finalize_partial(msg, error_msg=f"下载失败 {f_count} 个视频", result_summary=result_summary, subtasks=subtasks)
         else:
             await self.finalize_failure(msg, error_msg=f"下载失败 {f_count} 个视频", result_summary=result_summary, subtasks=subtasks)
