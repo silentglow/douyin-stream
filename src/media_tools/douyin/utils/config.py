@@ -8,6 +8,7 @@
 - 路径规范化
 """
 
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -171,7 +172,10 @@ def get_db_path() -> Path:
     Returns:
         数据库路径
     """
-    return PROJECT_ROOT / "data" / "media_tools.db"
+    env_path = os.environ.get("MEDIA_TOOLS_DB_PATH", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return get_config().get_db_path()
 
 
 # 导出常用路径（延迟计算）

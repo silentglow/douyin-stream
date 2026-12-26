@@ -128,6 +128,9 @@ class ConfigManager:
 
     def get_db_path(self):
         """获取数据库路径"""
+        env_path = os.environ.get("MEDIA_TOOLS_DB_PATH", "").strip()
+        if env_path:
+            return Path(env_path).expanduser()
         path = self.get("database.path")
         if path:
             return Path(path).expanduser()

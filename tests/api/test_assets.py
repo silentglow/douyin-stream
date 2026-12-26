@@ -3,9 +3,19 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from media_tools.api.app import app
+
+
+@pytest.fixture(autouse=True)
+def _restore_db_path_after_init(monkeypatch):
+    from media_tools.store import db as store_db
+
+    monkeypatch.setattr(store_db, "_db_path", store_db.get_db_path())
+    yield
+    store_db.close_db_connection()
 
 
 def test_get_assets_by_creator():

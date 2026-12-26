@@ -68,6 +68,11 @@ _RUNTIME_DEFAULTS: dict[str, str] = {
     "api_key": "",
     "export_format": "md",
     "download_engine": "f2",
+    "task_ledger_enabled": "false",
+    "auto_pipeline_enabled": "false",
+    "pipeline_max_concurrent_tasks": "2",
+    "pipeline_download_concurrency": "3",
+    "pipeline_transcribe_concurrency": "2",
 }
 
 
@@ -185,6 +190,17 @@ def get_download_engine() -> str:
     return "native" if raw == "native" else "f2"
 
 
+def is_auto_pipeline_enabled() -> bool:
+    """阶段 3 全自动流水线总开关（默认关闭，关闭时完全走旧路径）。"""
+    return get_runtime_setting_bool("auto_pipeline_enabled", False)
+
+
+def get_pipeline_max_concurrent_tasks() -> int:
+    """全自动流水线全局同时运行的任务数上限（1-16，默认 2）。"""
+    raw = get_runtime_setting_int("pipeline_max_concurrent_tasks", 2)
+    return max(1, min(16, raw))
+
+
 # --- Config.yaml access (read-only for runtime) ---
 
 _CONFIG_MGR: Any | None = None
@@ -233,6 +249,9 @@ def get_project_root() -> Path:
 
 def get_db_path() -> Path:
     """获取数据库文件路径。来源：config.yaml。"""
+    env_path = os.environ.get("MEDIA_TOOLS_DB_PATH", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
     return _get_config_mgr().get_db_path()
 
 

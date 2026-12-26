@@ -125,7 +125,7 @@ async def test_probe_login_state_uses_required_params_and_checked_cookie(monkeyp
     )
     monkeypatch.setattr(
         "media_tools.douyin.core.f2_helper.get_f2_kwargs",
-        lambda: {
+        lambda **kw: {
             "timeout": 10,
             "cookie": "sessionid=old; UIFID=old-uifid",
             "headers": {"User-Agent": "ua", "uifid": "old-uifid", "x-tt-argus": "1"},

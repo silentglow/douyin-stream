@@ -69,9 +69,12 @@ def merge_f2_config(main_conf: dict, custom_conf: dict) -> dict:
     return result
 
 
-def get_f2_kwargs() -> dict:
+def get_f2_kwargs(*, mark_used: bool = True) -> dict:
     """
     获取 F2 所需的配置参数
+
+    Args:
+        mark_used: 是否刷新被选中池账号的 last_used。自检、Cookie 池初始化等只读场景应传 False。
 
     Returns:
         F2 配置字典
@@ -80,7 +83,8 @@ def get_f2_kwargs() -> dict:
 
     from media_tools.core.cookie_manager import get_cookie_manager
 
-    cookie = get_cookie_manager().get_cookie("douyin")
+    cm = get_cookie_manager()
+    cookie = cm.get_cookie("douyin") if mark_used else cm.peek_cookie("douyin")
     if not cookie:
         cookie = config.get_cookie()
 

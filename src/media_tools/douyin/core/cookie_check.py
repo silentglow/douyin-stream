@@ -100,7 +100,7 @@ async def _probe_login_state(cookie: str, timeout: float) -> tuple[int, str]:
 
     from media_tools.douyin.core.f2_helper import get_f2_kwargs
 
-    kwargs = get_f2_kwargs()
+    kwargs = get_f2_kwargs(mark_used=False)
     kwargs["cookie"] = cookie
 
     # 检查输入 Cookie 时，网关头必须来自这份 Cookie，而不是账号池当前 Cookie。
@@ -131,6 +131,14 @@ async def _probe_login_state(cookie: str, timeout: float) -> tuple[int, str]:
         endpoint = crawler.bogus_manager.model_2_endpoint(
             crawler.headers.get("User-Agent"), SELF_PROFILE_ENDPOINT, params
         )
+        import os
+        from urllib.parse import urlsplit, urlunsplit
+
+        base = (os.environ.get("MEDIA_TOOLS_NATIVE_API_BASE_URL") or "").strip()
+        if base:
+            parts = urlsplit(endpoint)
+            base_parts = urlsplit(base)
+            endpoint = urlunsplit((base_parts.scheme, base_parts.netloc, parts.path, parts.query, parts.fragment))
         response = await crawler.aclient.get(endpoint)
         return response.status_code, response.text
     finally:

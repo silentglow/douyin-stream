@@ -269,7 +269,7 @@ def _get_active_qwen_cookie_from_pool() -> str:
                   AND cookie_data IS NOT NULL AND cookie_data != ''
                 ORDER BY
                     CASE WHEN last_used IS NULL THEN 0 ELSE 1 END,
-                    last_used ASC,
+                    datetime(last_used) ASC,
                     create_time ASC
                 LIMIT 1
                 """,

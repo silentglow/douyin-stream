@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime
 
 from media_tools.logger import get_logger
 from media_tools.store.db import get_db_connection
@@ -47,7 +48,7 @@ class CookieManager:
                   AND cookie_data IS NOT NULL AND cookie_data != ''
                 ORDER BY
                     CASE WHEN last_used IS NULL THEN 0 ELSE 1 END,
-                    last_used ASC,
+                    datetime(last_used) ASC,
                     create_time ASC
                 LIMIT 1
                 """,
@@ -72,8 +73,8 @@ class CookieManager:
         try:
             with get_db_connection() as conn:
                 conn.execute(
-                    "UPDATE Accounts_Pool SET last_used = CURRENT_TIMESTAMP WHERE platform = ? AND account_id = ?",
-                    (platform, account_id),
+                    "UPDATE Accounts_Pool SET last_used = ? WHERE platform = ? AND account_id = ?",
+                    (datetime.now().isoformat(timespec="microseconds"), platform, account_id),
                 )
                 conn.commit()
         except (sqlite3.Error, OSError) as e:
@@ -128,6 +129,26 @@ class CookieManager:
                 )
             )
         return accounts
+
+    def peek_cookie(self, platform: str) -> str:
+        """只读获取 LRU 首个 active 账号 Cookie，不刷新 last_used（用于只读配置与自检）。"""
+        if platform not in SUPPORTED_PLATFORMS:
+            return ""
+        with get_db_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT cookie_data FROM Accounts_Pool
+                WHERE platform = ? AND status = 'active'
+                  AND cookie_data IS NOT NULL AND cookie_data != ''
+                ORDER BY
+                    CASE WHEN last_used IS NULL THEN 0 ELSE 1 END,
+                    datetime(last_used) ASC,
+                    create_time ASC
+                LIMIT 1
+                """,
+                (platform,),
+            ).fetchone()
+        return str(row[0]).strip() if row and row[0] else ""
 
     def _get_pool_cookie(self, platform: str, *, account_id: str = "") -> str:
         if account_id:
