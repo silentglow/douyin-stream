@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { getTaskDisplayState, isTaskStale, taskTypeLabel, getTaskError } from './display-state';
+import {
+  getTaskDisplayState,
+  getTaskStatusLabel,
+  isTaskStale,
+  taskTypeLabel,
+  getTaskError,
+} from './display-state';
 import { getStageInfo, getStageProgress } from './stages';
 import type { Task } from '@/lib/api';
 
@@ -47,6 +53,13 @@ describe('display-state truthfulness (phase 0)', () => {
     expect(isTaskStale(running)).toBe(true);
     expect(getTaskDisplayState(running)).toBe('stale');
     expect(getTaskError(running)).toContain('长时间没有更新');
+  });
+
+  it('treats CANCELLED as cancelled state rather than failure', () => {
+    const cancelled = makeTask({ task_id: 'c1', status: 'CANCELLED', progress: 0.35 });
+    expect(getTaskDisplayState(cancelled)).toBe('cancelled');
+    expect(getTaskStatusLabel(cancelled)).toBe('已取消');
+    expect(getTaskDisplayState(makeTask({ task_id: 'f1', status: 'FAILED' }))).toBe('failed');
   });
 
   it('provides labels for creator_sync / creator_sync_missing / full_sync_missing', () => {

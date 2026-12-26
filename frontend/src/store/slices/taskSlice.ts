@@ -194,7 +194,35 @@ export const createTaskSlice: StateCreator<StoreState, [], [], TaskSlice> = (set
               const wsValid = Number.isFinite(wsTs);
               const restValid = Number.isFinite(restTs);
               if (wsValid && restValid) {
-                return wsTs > restTs ? wsTask : t;
+                if (wsTs > restTs) return wsTask;
+                if (wsTs === restTs) {
+                  // update_time 相同说明是同一笔 DB 写入：REST /history 会用估算覆盖
+                  // payload.pipeline_progress，因此合并时保留本地（WS/DB 原始）的 payload 字段，
+                  // 只吸收 REST 新增的顶层字段。
+                  let mergedPayload = wsTask.payload;
+                  try {
+                    const restObj = JSON.parse(t.payload || '{}');
+                    const localObj = JSON.parse(wsTask.payload || '{}');
+                    mergedPayload = JSON.stringify({ ...restObj, ...localObj });
+                  } catch {
+                    // keep wsTask.payload as-is
+                  }
+                  return { ...t, ...wsTask, payload: mergedPayload };
+                }
+                if (t.status === wsTask.status) {
+                  // restTs 更新但状态未变：通常是后端心跳只推进了 update_time（不推 WS），
+                  // 采用 REST 的时间戳与标量，同时保留 WS 的真实 payload（不被估算覆盖）。
+                  let mergedPayload = t.payload;
+                  try {
+                    const restObj = JSON.parse(t.payload || '{}');
+                    const localObj = JSON.parse(wsTask.payload || '{}');
+                    mergedPayload = JSON.stringify({ ...restObj, ...localObj });
+                  } catch {
+                    // keep wsTask.payload as-is
+                  }
+                  return { ...t, payload: mergedPayload };
+                }
+                return t;
               }
               if (wsValid) return wsTask;
               if (restValid) return t;

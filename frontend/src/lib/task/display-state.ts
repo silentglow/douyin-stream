@@ -4,10 +4,18 @@ import { taskTimestamp, formatDurationMs } from './formatters';
 const ACTIVE_STATUSES = new Set(['RUNNING', 'PENDING', 'PAUSED']);
 const SUCCESS_STATUSES = new Set(['COMPLETED', 'SUCCESS']);
 const PARTIAL_STATUSES = new Set(['PARTIAL_FAILED']);
-const FAILURE_STATUSES = new Set(['FAILED', 'ERROR', 'CANCELLED']);
+const FAILURE_STATUSES = new Set(['FAILED', 'ERROR']);
 const STALE_MINUTES = 20;
 
-export type DisplayTaskState = 'running' | 'success' | 'failed' | 'partial' | 'stale' | 'unknown' | 'paused';
+export type DisplayTaskState =
+  | 'running'
+  | 'success'
+  | 'failed'
+  | 'partial'
+  | 'stale'
+  | 'cancelled'
+  | 'unknown'
+  | 'paused';
 
 export function parseTaskMessage(payload?: string) {
   if (!payload) return '';
@@ -49,6 +57,7 @@ export function isTaskStale(task: Task, now = Date.now()) {
 
 export function getTaskDisplayState(task: Task): DisplayTaskState {
   if (task.status === 'PAUSED') return 'paused';
+  if (task.status === 'CANCELLED') return 'cancelled';
   if (isTaskStale(task)) return 'stale';
   if (ACTIVE_STATUSES.has(task.status)) {
     return 'running';
@@ -69,6 +78,7 @@ export function getTaskStatusLabel(task: Task) {
       partial: '部分失败',
       failed: '失败',
       stale: '已过期',
+      cancelled: '已取消',
       unknown: task.status,
     }[state] || task.status
   );

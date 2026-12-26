@@ -129,4 +129,59 @@ describe('taskSlice phase0 truth', () => {
     await store.getState().fetchInitialTasks();
     expect(store.getState().tasks.map((t) => t.task_id)).toContain('ws-new');
   });
+
+  it('fetchInitialTasks does not overwrite real pipeline_progress with REST estimates on equal update_time', async () => {
+    const wsPp = { stage: 'download', download: { done: 4, total: 20 } };
+    const restPp = { stage: 'downloading', download: { done: 0, total: 1 } };
+    const wsTask = makeTask({
+      task_id: 'eq1',
+      status: 'RUNNING',
+      progress: 0.35,
+      payload: JSON.stringify({ msg: '下载第4个', pipeline_progress: wsPp }),
+      update_time: '2026-12-26T10:34:22.586216',
+    });
+    const restTask = makeTask({
+      task_id: 'eq1',
+      status: 'RUNNING',
+      progress: 0.35,
+      payload: JSON.stringify({ msg: '下载第4个', pipeline_progress: restPp }),
+      update_time: '2026-12-26T10:34:22.586216',
+    });
+    vi.mocked(getTaskHistory).mockResolvedValueOnce([restTask]);
+    const store = createTaskStore([wsTask]);
+
+    await store.getState().fetchInitialTasks();
+    const t = store.getState().tasks[0];
+    expect(t.progress).toBe(0.35);
+    expect(JSON.parse(t.payload).pipeline_progress).toEqual(wsPp);
+  });
+
+  it('fetchInitialTasks keeps WS payload when heartbeat advances REST update_time without status change', async () => {
+    const wsPp = { stage: 'download', download: { done: 4, total: 20 } };
+    const restPp = { stage: 'downloading', download: { done: 0, total: 1 } };
+    const wsTask = makeTask({
+      task_id: 'hb1',
+      status: 'RUNNING',
+      progress: 0.35,
+      payload: JSON.stringify({ msg: '真实消息', pipeline_progress: wsPp, subtasks: [{ title: 's1', status: 'completed' }] }),
+      update_time: '2026-12-26T10:00:00.000Z',
+    });
+    const restTask = makeTask({
+      task_id: 'hb1',
+      status: 'RUNNING',
+      progress: 0.35,
+      payload: JSON.stringify({ msg: '估算消息', pipeline_progress: restPp }),
+      update_time: '2026-12-26T10:00:30.000Z',
+    });
+    vi.mocked(getTaskHistory).mockResolvedValueOnce([restTask]);
+    const store = createTaskStore([wsTask]);
+
+    await store.getState().fetchInitialTasks();
+    const t = store.getState().tasks[0];
+    expect(t.update_time).toBe('2026-12-26T10:00:30.000Z');
+    const p = JSON.parse(t.payload);
+    expect(p.pipeline_progress).toEqual(wsPp);
+    expect(p.subtasks).toEqual([{ title: 's1', status: 'completed' }]);
+    expect(p.msg).toBe('真实消息');
+  });
 });

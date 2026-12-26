@@ -96,6 +96,7 @@ const STATE_LABEL: Record<string, string> = {
   partial: '部分失败',
   failed: '失败',
   stale: '已中断',
+  cancelled: '已取消',
   unknown: '未知',
 };
 
@@ -550,7 +551,9 @@ export function TaskIsland({ isOpen, onToggle, onClose }: TaskIslandProps) {
                                       ? '已完成'
                                       : isFailed
                                         ? '执行失败'
-                                        : '排队中')}
+                                        : state === 'cancelled'
+                                          ? '任务已取消'
+                                          : '排队中')}
                             </div>
 
                             {err && (isFailed || isPartial || isPaused) && (
