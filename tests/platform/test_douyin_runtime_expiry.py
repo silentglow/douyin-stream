@@ -31,7 +31,7 @@ def test_runtime_recheck_marks_expired_when_confirmed() -> None:
 def test_runtime_recheck_does_not_mark_on_blocked_or_error() -> None:
     for status in ("blocked", "error", "missing"):
         marked: list[tuple[str, ...]] = []
-        manager = SimpleNamespace(mark_account_status=lambda *args: marked.append(args))
+        manager = SimpleNamespace(mark_account_status=lambda *args, bucket=marked: bucket.append(args))
         with (
             patch(
                 "media_tools.douyin.core.cookie_check.check_douyin_cookie",

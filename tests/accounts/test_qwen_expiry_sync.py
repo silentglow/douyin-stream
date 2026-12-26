@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from media_tools.accounts.quota import QwenNotLoggedInError, QuotaSnapshot, claim_equity_quota
+from media_tools.accounts.quota import QuotaSnapshot, QwenNotLoggedInError, claim_equity_quota
 
 
 def _make_memory_db(rows: list[tuple[str, str, str, str]]) -> sqlite3.Connection:
