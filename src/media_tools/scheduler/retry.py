@@ -63,13 +63,20 @@ def schedule_auto_retry(task_id: str) -> None:
     except RuntimeError:
         logger.debug(f"schedule_auto_retry skipped (no running loop) task_id={task_id}")
         return
+    from media_tools.scheduler import ledger as task_ledger
+
+    if task_ledger.is_task_pipeline_managed(task_id):
+        logger.debug(f"schedule_auto_retry skipped (managed by persistent queue) task_id={task_id}")
+        return
     background.create(handle_auto_retry(task_id), name=f"auto_retry:{task_id}")
 
 
 async def handle_auto_retry(task_id: str) -> None:
     from media_tools.scheduler import ledger as task_ledger
 
-    if task_ledger.is_ledger_enabled():
+    if task_ledger.is_task_pipeline_managed(task_id):
+        return
+    if task_ledger.should_use_ledger(task_id):
         await _handle_auto_retry_ledger(task_id)
         return
     db_marked_running = False

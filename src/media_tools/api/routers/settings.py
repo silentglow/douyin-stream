@@ -15,6 +15,7 @@ from media_tools.bilibili.cookie_check import check_bilibili_cookie
 from media_tools.core.config import (
     get_app_config,
     get_download_engine,
+    get_pipeline_max_concurrent_tasks,
     get_runtime_setting,
     get_runtime_setting_bool,
     get_runtime_setting_int,
@@ -71,6 +72,11 @@ class GlobalSettingsRequest(BaseModel):
     youtube_proxy: str | None = None
     bilibili_proxy: str | None = None
     download_engine: str | None = None
+    task_ledger_enabled: bool | None = None
+    auto_pipeline_enabled: bool | None = None
+    pipeline_max_concurrent_tasks: int | None = None
+    pipeline_download_concurrency: int | None = None
+    pipeline_transcribe_concurrency: int | None = None
 
 
 class RemarkRequest(BaseModel):
@@ -131,6 +137,13 @@ def get_settings():
             "youtube_proxy": youtube_proxy,
             "bilibili_proxy": bilibili_proxy,
             "download_engine": get_download_engine(),
+            "task_ledger_enabled": get_runtime_setting_bool("task_ledger_enabled", False),
+            "auto_pipeline_enabled": get_runtime_setting_bool("auto_pipeline_enabled", False),
+            "pipeline_max_concurrent_tasks": get_pipeline_max_concurrent_tasks(),
+            "pipeline_download_concurrency": max(1, min(8, get_runtime_setting_int("pipeline_download_concurrency", 3))),
+            "pipeline_transcribe_concurrency": max(
+                1, min(8, get_runtime_setting_int("pipeline_transcribe_concurrency", 2))
+            ),
         },
         "status_summary": {
             "qwen_ready": qwen_ready,
@@ -187,6 +200,10 @@ async def add_douyin_account(req: DouyinAccountRequest):
             logger.debug("抖音账号导入时获取昵称失败", exc_info=True)
         AccountRepository.create(account_id, "douyin", cookie, req.remark, status=initial_status)
         persist_nickname("douyin", account_id, nickname)
+        if initial_status == "active":
+            from media_tools.scheduler.pipeline_queue import notify_douyin_cookie_available
+
+            notify_douyin_cookie_available()
         return {"status": "success", "account_id": account_id}
     except HTTPException:
         raise
@@ -361,37 +378,21 @@ async def claim_qwen_quota_endpoint():
 @router.post("/global")
 def update_global_settings(req: GlobalSettingsRequest):
     try:
-        if (
-            req.concurrency is None
-            and req.auto_delete is None
-            and req.auto_transcribe is None
-            and req.export_format is None
-            and req.transcript_output_dir is None
-            and req.youtube_proxy is None
-            and req.bilibili_proxy is None
-            and req.download_engine is None
-        ):
-            raise HTTPException(status_code=400, detail="No fields to update")
-        engine: str | None = None
-        if req.download_engine is not None:
-            engine = req.download_engine.strip().lower()
-            if engine not in ("f2", "native"):
-                raise HTTPException(status_code=400, detail="download_engine must be one of: f2, native")
+        updates: dict[str, object] = {}
         if req.concurrency is not None:
             if req.concurrency < 1 or req.concurrency > 100:
                 raise HTTPException(status_code=400, detail="concurrency 必须在 1-100 之间")
-            set_runtime_setting("concurrency", req.concurrency)
+            updates["concurrency"] = req.concurrency
         if req.auto_delete is not None:
-            set_runtime_setting("auto_delete", req.auto_delete)
+            updates["auto_delete"] = req.auto_delete
         if req.auto_transcribe is not None:
-            set_runtime_setting("auto_transcribe", req.auto_transcribe)
+            updates["auto_transcribe"] = req.auto_transcribe
         if req.export_format is not None:
             if req.export_format not in ("md", "docx", "pdf", "srt", "txt"):
                 raise HTTPException(status_code=400, detail="export_format must be one of: md, docx, pdf, srt, txt")
-            set_runtime_setting("export_format", req.export_format)
+            updates["export_format"] = req.export_format
         if req.transcript_output_dir is not None:
             import os
-            from pathlib import Path
 
             from media_tools.common.paths import get_project_root
 
@@ -401,13 +402,41 @@ def update_global_settings(req: GlobalSettingsRequest):
                 raise HTTPException(status_code=400, detail="transcript_output_dir 必须在项目目录内")
             if not os.path.isdir(target):
                 raise HTTPException(status_code=400, detail="transcript_output_dir 目录不存在")
-            set_runtime_setting("transcript_output_dir", str(target))
+            updates["transcript_output_dir"] = str(target)
         if req.youtube_proxy is not None:
-            set_runtime_setting("youtube_proxy", req.youtube_proxy.strip())
+            updates["youtube_proxy"] = req.youtube_proxy.strip()
         if req.bilibili_proxy is not None:
-            set_runtime_setting("bilibili_proxy", req.bilibili_proxy.strip())
-        if engine is not None:
-            set_runtime_setting("download_engine", engine)
+            updates["bilibili_proxy"] = req.bilibili_proxy.strip()
+        if req.download_engine is not None:
+            engine = req.download_engine.strip().lower()
+            if engine not in ("f2", "native"):
+                raise HTTPException(status_code=400, detail="download_engine must be one of: f2, native")
+            updates["download_engine"] = engine
+        if req.task_ledger_enabled is not None:
+            updates["task_ledger_enabled"] = req.task_ledger_enabled
+        if req.auto_pipeline_enabled is not None:
+            updates["auto_pipeline_enabled"] = req.auto_pipeline_enabled
+        if req.pipeline_max_concurrent_tasks is not None:
+            if req.pipeline_max_concurrent_tasks < 1 or req.pipeline_max_concurrent_tasks > 16:
+                raise HTTPException(status_code=400, detail="pipeline_max_concurrent_tasks 必须在 1-16 之间")
+            updates["pipeline_max_concurrent_tasks"] = req.pipeline_max_concurrent_tasks
+        if req.pipeline_download_concurrency is not None:
+            if req.pipeline_download_concurrency < 1 or req.pipeline_download_concurrency > 8:
+                raise HTTPException(status_code=400, detail="pipeline_download_concurrency 必须在 1-8 之间")
+            updates["pipeline_download_concurrency"] = req.pipeline_download_concurrency
+        if req.pipeline_transcribe_concurrency is not None:
+            if req.pipeline_transcribe_concurrency < 1 or req.pipeline_transcribe_concurrency > 8:
+                raise HTTPException(status_code=400, detail="pipeline_transcribe_concurrency 必须在 1-8 之间")
+            updates["pipeline_transcribe_concurrency"] = req.pipeline_transcribe_concurrency
+
+        if not updates:
+            raise HTTPException(status_code=400, detail="No fields to update")
+        for key, value in updates.items():
+            set_runtime_setting(key, value)
+        if "auto_pipeline_enabled" in updates or "task_ledger_enabled" in updates:
+            from media_tools.scheduler.pipeline_queue import wake_pipeline_dispatcher_threadsafe
+
+            wake_pipeline_dispatcher_threadsafe()
         return {"status": "success"}
     except HTTPException:
         raise

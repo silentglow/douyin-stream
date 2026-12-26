@@ -20,13 +20,14 @@ def get_current_version(conn: sqlite3.Connection) -> int:
 
 
 def run_migrations(conn: sqlite3.Connection) -> None:
-    from . import _001_init, _002_account_nickname, _003_task_ledger
+    from . import _001_init, _002_account_nickname, _003_task_ledger, _004_phase3_automation
 
     current = get_current_version(conn)
     migrations = [
         (1, _001_init),
         (2, _002_account_nickname),
         (3, _003_task_ledger),
+        (4, _004_phase3_automation),
     ]
 
     for version, module in migrations:

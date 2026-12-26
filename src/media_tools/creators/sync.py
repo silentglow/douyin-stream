@@ -260,6 +260,20 @@ class CreatorSyncWorker(BaseWorker):
             creator_row.get("nickname") if isinstance(creator_row, dict) else creator_row["nickname"]
         ) or uid
 
+        from media_tools.core.config import is_auto_pipeline_enabled
+
+        if platform == "douyin" and is_auto_pipeline_enabled():
+            from media_tools.creators.stream_pipeline import run_creator_stream_sync
+
+            await run_creator_stream_sync(
+                self,
+                task_id,
+                uid=uid,
+                mode=mode,
+                batch_size=batch_size,
+            )
+            return
+
         # 查询 last_fetch_time（增量模式需要）
         last_fetch_time = None
         if mode == "incremental":

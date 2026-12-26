@@ -87,6 +87,8 @@ def _register_background_task(task_id: str, coro) -> asyncio.Task:
             return
         if exc is None:
             return
+        if background.is_shutting_down():
+            return
 
         logger.error(f"Background task {task_id} crashed: {exc!r}")
         # worker 抛出未捕获异常时其内部不会调用 _fail_task，DB 仍是 RUNNING；

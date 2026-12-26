@@ -69,13 +69,15 @@ async def _transcribe_files_legacy(task_id: str, _progress_fn, new_files: list, 
         for r in report.results:
             if r.get("success"):
                 vp = Path(r.get("video_path", ""))
-                MediaAssetService.mark_archived(vp)
-                try:
-                    vp.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError as e:
-                    logger.error(f"删除转写后视频失败: {vp}, {e}")
+                if MediaAssetService.mark_archived(vp):
+                    try:
+                        vp.unlink()
+                    except FileNotFoundError:
+                        pass
+                    except OSError as e:
+                        logger.error(f"删除转写后视频失败: {vp}, {e}")
+                else:
+                    logger.warning(f"归档标记未命中记录，保留源视频: {vp}")
 
     result_summary = {
         "success": success_count,
@@ -334,8 +336,10 @@ async def transcribe_files(task_id: str, _progress_fn, new_files: list, display_
             if r.get("success"):
                 vp = Path(r.get("video_path", ""))
                 try:
-                    MediaAssetService.mark_archived(vp)
-                    vp.unlink()
+                    if MediaAssetService.mark_archived(vp):
+                        vp.unlink()
+                    else:
+                        logger.warning(f"归档标记未命中记录，保留源视频: {vp}")
                 except FileNotFoundError:
                     pass
                 except OSError as e:

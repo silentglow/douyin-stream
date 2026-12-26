@@ -44,6 +44,21 @@ class TaskCancelledError(Exception):
     """内部协作取消信号（仅在检测到任务取消事件时抛出，最终由编排层统一转 CancelledError）。"""
 
 
+class GatewayFetchError(RuntimeError):
+    """元数据网关请求失败，附带 HTTP 状态码与业务 status_code 便于错误分类与 Cookie 轮换。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int = 0,
+        api_status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.api_status_code = api_status_code
+
+
 @dataclass
 class NativeAweme:
     aweme_id: str
@@ -221,6 +236,23 @@ class DouyinMetadataGateway:
             await self._client.aclose()
             self._client = None
 
+    def set_cookie(self, cookie: str) -> None:
+        """运行时切换 Cookie 并同步更新网关与底层 httpx 客户端的设备指纹头。"""
+        from media_tools.douyin.core.cookie_check import parse_cookie_keys
+
+        self._cookie = cookie
+        for hdrs in (self._headers, self._client.headers if self._client is not None else None):
+            if hdrs is None:
+                continue
+            for key in list(hdrs.keys()):
+                if key.lower() in ("cookie", "uifid", "x-tt-argus"):
+                    del hdrs[key]
+            hdrs["Cookie"] = cookie
+            uifid = parse_cookie_keys(cookie).get("uifid")
+            if uifid:
+                hdrs["uifid"] = uifid
+                hdrs["x-tt-argus"] = "1"
+
     def build_endpoint(self, path_or_full_url: str, params_model: Any) -> str:
         endpoint = self._bogus.model_2_endpoint(self._ua, path_or_full_url, params_model.model_dump())
         if self._api_base_url:
@@ -239,16 +271,33 @@ class DouyinMetadataGateway:
             assert self._client is not None
             resp = await self._client.get(endpoint)
             if resp.status_code != 200:
-                raise RuntimeError(f"元数据接口 HTTP {resp.status_code}")
+                raise GatewayFetchError(f"元数据接口 HTTP {resp.status_code}", http_status=resp.status_code)
             data = resp.json()
         if not isinstance(data, dict):
             raise RuntimeError("元数据接口返回非 JSON 对象")
         status_code = data.get("status_code")
         if status_code is not None and _to_int(status_code, -1) != 0:
             status_msg = data.get("status_msg") or ""
-            raise RuntimeError(f"元数据接口 status_code={status_code} {status_msg}".strip())
+            raise GatewayFetchError(
+                f"元数据接口 status_code={status_code} {status_msg}".strip(),
+                http_status=200,
+                api_status_code=_to_int(status_code, -1),
+            )
         _raise_if_cancelled(task_id)
         return data
+
+    async def fetch_user_post_page(
+        self,
+        sec_user_id: str,
+        *,
+        cursor_ms: int = 0,
+        count: int | None = None,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """抓取单页作品列表（游标与重试策略由调用方控制，供边下边转流水线使用）。"""
+        params = UserPost(max_cursor=int(cursor_ms), count=int(count or self._page_size), sec_user_id=sec_user_id)
+        endpoint = self.build_endpoint(DouyinAPIEndpoints.USER_POST, params)
+        return await self._get_json(endpoint, task_id=task_id)
 
     async def fetch_user_post_pages(
         self,

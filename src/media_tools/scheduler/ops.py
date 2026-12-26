@@ -54,6 +54,7 @@ def cleanup_stale_tasks(
     conn: sqlite3.Connection,
     stale_minutes: int | None = None,
     is_startup: bool = False,
+    skip_task_ids: set[str] | None = None,
 ) -> int:
     default_minutes = stale_minutes if stale_minutes is not None else get_task_stale_minutes()
     default_minutes = default_minutes if default_minutes > 0 else DEFAULT_TASK_STALE_MINUTES
@@ -63,6 +64,7 @@ def cleanup_stale_tasks(
 
     old_factory = conn.row_factory
     conn.row_factory = sqlite3.Row
+    skip_set = set(skip_task_ids or ())
     try:
         rows = conn.execute(
             """
@@ -80,6 +82,8 @@ def cleanup_stale_tasks(
         stale_marked_ids: list[str] = []
         for row in rows:
             task_id = row["task_id"]
+            if task_id in skip_set or task_ledger.is_pipeline_managed_payload(row["payload"]):
+                continue
             update_time_raw = row["update_time"]
             try:
                 last_update = datetime.fromisoformat(str(update_time_raw))
@@ -253,7 +257,7 @@ async def update_task_progress(
 ):
     from media_tools.scheduler import ledger as task_ledger
 
-    if task_ledger.is_ledger_enabled():
+    if task_ledger.should_use_ledger(task_id):
         await task_ledger.update_task_progress(
             task_id,
             progress,
@@ -345,7 +349,7 @@ async def _mark_task_paused(task_id: str, task_type: str) -> bool:
     """Persist a cooperative pause without allowing late worker updates to revive it."""
     from media_tools.scheduler import ledger as task_ledger
 
-    if task_ledger.is_ledger_enabled():
+    if task_ledger.should_use_ledger(task_id):
         return await task_ledger.mark_paused(task_id, task_type)
     msg = "任务已暂停"
     updated = False
@@ -379,9 +383,23 @@ async def _mark_task_paused(task_id: str, task_type: str) -> bool:
 
 
 async def _mark_task_cancelled(task_id: str, task_type: str) -> None:
+    from media_tools.core import background
     from media_tools.scheduler import ledger as task_ledger
 
-    if task_ledger.is_ledger_enabled():
+    if background.is_shutting_down() and task_ledger.is_task_pipeline_managed(task_id):
+        from media_tools.scheduler.pipeline_queue import requeue_task_sync
+
+        requeue_task_sync(
+            task_id,
+            preserve_completed=True,
+            clear_suspend=False,
+            msg="服务关闭，任务已回队列等待重启续跑",
+            shutdown_requeue=True,
+            require_statuses=("PENDING", "RUNNING", "PAUSED"),
+        )
+        return
+
+    if task_ledger.should_use_ledger(task_id):
         await task_ledger.mark_cancelled(task_id, task_type)
         return
     msg = "任务已取消"
@@ -434,7 +452,7 @@ async def _complete_task(
 ) -> None:
     from media_tools.scheduler import ledger as task_ledger
 
-    if task_ledger.is_ledger_enabled():
+    if task_ledger.should_use_ledger(task_id):
         await task_ledger.complete_task(
             task_id,
             task_type,
@@ -509,7 +527,7 @@ async def _complete_task(
 async def _fail_task(task_id: str, task_type: str, error: str) -> None:
     from media_tools.scheduler import ledger as task_ledger
 
-    if task_ledger.is_ledger_enabled():
+    if task_ledger.should_use_ledger(task_id):
         await task_ledger.fail_task(task_id, task_type, error)
         return
     updated = False

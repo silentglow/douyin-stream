@@ -211,15 +211,24 @@ _WORKER_DISPATCHERS: list[_WorkerDispatch] = [
 async def _start_task_worker(task_id: str, task_type: str, original_params: dict[str, Any]):
     for entry in _WORKER_DISPATCHERS:
         if entry.match(task_type, original_params):
-            req = entry.build_request(original_params)
-            if entry.needs_register_local_assets:
-                _register_local_assets(req.file_paths, req.delete_after, req.directory_root)
-            _register_background_task(task_id, entry.build_worker(task_id, req, original_params))
+            coro = build_worker_coroutine(task_id, task_type, original_params)
+            _register_background_task(task_id, coro)
             return {
                 "task_id": task_id,
                 "status": "started",
                 "message": entry.start_message,
             }
+    raise HTTPException(status_code=400, detail=f"Unsupported task type: {task_type}")
+
+
+def build_worker_coroutine(task_id: str, task_type: str, original_params: dict[str, Any]):
+    """按任务类型构造 Worker 协程（不直接注册后台任务，供持久队列调度器接管生命周期）。"""
+    for entry in _WORKER_DISPATCHERS:
+        if entry.match(task_type, original_params):
+            req = entry.build_request(original_params)
+            if entry.needs_register_local_assets:
+                _register_local_assets(req.file_paths, req.delete_after, req.directory_root)
+            return entry.build_worker(task_id, req, original_params)
     raise HTTPException(status_code=400, detail=f"Unsupported task type: {task_type}")
 
 
@@ -232,11 +241,7 @@ async def resume_paused_task(task_id: str, task_type: str, original_params: dict
     from media_tools.scheduler import ledger as task_ledger
 
     ledger_on = task_ledger.is_ledger_enabled()
-    params = (
-        task_ledger.extract_original_params(original_params)
-        if ledger_on
-        else {key: value for key, value in original_params.items() if key != "msg"}
-    )
+    params = task_ledger.extract_original_params(original_params)
     for entry in _WORKER_DISPATCHERS:
         if entry.match(task_type, params):
             req = entry.build_request(params)
@@ -264,12 +269,36 @@ async def resume_paused_task(task_id: str, task_type: str, original_params: dict
 
 async def dispatch_new_task(task_id: str, task_type: str, params: dict[str, Any]):
     """创建新任务（写入 DB）并启动对应 Worker。"""
+    from media_tools.core.config import is_auto_pipeline_enabled
+
+    if is_auto_pipeline_enabled():
+        for entry in _WORKER_DISPATCHERS:
+            if entry.match(task_type, params):
+                break
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported task type: {task_type}")
+        from media_tools.scheduler.pipeline_queue import enqueue_task
+
+        actual_tid, _ = await enqueue_task(
+            task_type,
+            params,
+            task_id=task_id,
+            priority=int(params.get("priority") or 0),
+            coalesce=True,
+            source="manual",
+        )
+        return {
+            "task_id": actual_tid,
+            "status": "queued",
+            "message": "任务已加入持久队列",
+        }
     await _create_task(task_id, task_type, params)
     return await _start_task_worker(task_id, task_type, params)
 
 
 async def _retry_task_worker(task_id: str, task_type: str, original_params: dict[str, Any]):
     """创建新任务并重试原任务逻辑。"""
+    from media_tools.core.config import is_auto_pipeline_enabled
     from media_tools.scheduler import ledger as task_ledger
 
     if task_ledger.is_ledger_enabled():
@@ -280,6 +309,10 @@ async def _retry_task_worker(task_id: str, task_type: str, original_params: dict
     for entry in _WORKER_DISPATCHERS:
         if entry.match(task_type, original_params):
             req = entry.build_request(original_params)
+            if is_auto_pipeline_enabled():
+                new_task_type = entry.retry_task_type(req) if entry.retry_task_type else task_type
+                retry_params = entry.retry_params(req, original_params)
+                return await dispatch_new_task(str(uuid.uuid4()), new_task_type, retry_params)
             new_task_id = str(uuid.uuid4())
             new_task_type = entry.retry_task_type(req) if entry.retry_task_type else task_type
             await _create_task(

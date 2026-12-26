@@ -25,12 +25,24 @@ _tasks: set[asyncio.Task[Any]] = set()
 # `asyncio.run_coroutine_threadsafe(coro, get_main_loop())` 把协程派发回主 loop，
 # 这样产生的 Task 才能被 `_active_tasks` 注册的 cancel 路径正确取消。
 _main_loop: asyncio.AbstractEventLoop | None = None
+_shutting_down: bool = False
 
 
 def set_main_loop(loop: asyncio.AbstractEventLoop) -> None:
     """在 FastAPI lifespan 启动期内调用一次，记录主事件循环。"""
-    global _main_loop
+    global _main_loop, _shutting_down
     _main_loop = loop
+    _shutting_down = False
+
+
+def mark_shutting_down() -> None:
+    """标记进程进入优雅停机阶段：运行中的持久队列任务应回队列而不是记取消。"""
+    global _shutting_down
+    _shutting_down = True
+
+
+def is_shutting_down() -> bool:
+    return _shutting_down
 
 
 def get_main_loop() -> asyncio.AbstractEventLoop | None:

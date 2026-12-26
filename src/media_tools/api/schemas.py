@@ -71,7 +71,7 @@ class DownloadBatchRequest(BaseModel):
         return [_validate_http_url(u) for u in v]
 
 
-SyncMode = Literal["incremental", "full"]
+SyncMode = Literal["incremental", "missing", "full"]
 # 单创作者同步：missing = 拉完整列表但跳过已下载，只补下缺失的视频
 CreatorSyncMode = Literal["incremental", "missing", "full"]
 
@@ -80,11 +80,13 @@ class CreatorDownloadRequest(BaseModel):
     uid: str = Field(min_length=1, max_length=200)
     mode: CreatorSyncMode = "incremental"
     batch_size: int | None = Field(default=None, ge=1, le=1000)
+    priority: int = Field(default=0, ge=-1000, le=1000)
 
 
 class FullSyncRequest(BaseModel):
     mode: SyncMode = "incremental"
     batch_size: int | None = Field(default=None, ge=1, le=1000)
+    priority: int = Field(default=0, ge=-1000, le=1000)
 
 
 class LocalTranscribeRequest(BaseModel):

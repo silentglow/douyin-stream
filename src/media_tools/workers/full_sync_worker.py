@@ -9,6 +9,7 @@ from media_tools.douyin.core.cancel_registry import clear_download_progress, get
 from media_tools.douyin.core.following_mgr import list_users
 from media_tools.platform.douyin import download_by_uid
 from media_tools.scheduler.base import BaseWorker, register_worker
+from media_tools.scheduler.repository import TaskRepository
 from media_tools.store.db import get_db_connection
 
 
@@ -26,6 +27,12 @@ class FullSyncWorker(BaseWorker):
         batch_size: int | None = None,
         original_params: dict | None = None,
     ) -> None:
+        from media_tools.core.config import is_auto_pipeline_enabled
+
+        if is_auto_pipeline_enabled():
+            await self._run_via_persistent_queue(task_id, mode=mode, batch_size=batch_size)
+            return
+
         users = list_users()
         if not users:
             await self.finalize_success("关注列表为空")
@@ -159,6 +166,62 @@ class FullSyncWorker(BaseWorker):
                 error_msg=f"全部 {total} 位创作者同步失败",
                 result_summary=result_summary,
             )
+
+    async def _run_via_persistent_queue(
+        self,
+        task_id: str,
+        *,
+        mode: str,
+        batch_size: int | None,
+    ) -> None:
+        from media_tools.scheduler.pipeline_queue import enqueue_task_sync
+
+        norm_mode = mode if mode in ("incremental", "missing", "full") else "incremental"
+        with get_db_connection() as conn:
+            rows = conn.execute(
+                "SELECT uid, sec_user_id, nickname FROM creators WHERE COALESCE(platform, 'douyin') = 'douyin' "
+                "AND COALESCE(sync_status, 'active') != 'deleted'"
+            ).fetchall()
+            creators_by_uid: dict[str, dict] = {}
+            for r in rows:
+                uid_val = str(r["uid"] or "").strip()
+                if uid_val:
+                    creators_by_uid[uid_val] = dict(r)
+            for user in list_users():
+                uid_val = str(user.get("uid") or "").strip()
+                if uid_val and uid_val not in creators_by_uid:
+                    creators_by_uid[uid_val] = {
+                        "uid": uid_val,
+                        "sec_user_id": user.get("sec_user_id"),
+                        "nickname": user.get("nickname"),
+                    }
+                    conn.execute(
+                        "INSERT OR IGNORE INTO creators (uid, sec_user_id, nickname, platform, sync_status) "
+                        "VALUES (?, ?, ?, 'douyin', 'active')",
+                        (uid_val, user.get("sec_user_id"), user.get("nickname")),
+                    )
+            conn.commit()
+
+        if not creators_by_uid:
+            await self.finalize_success("关注列表为空")
+            return
+
+        tids: list[str] = []
+        for uid_val in creators_by_uid:
+            tid, _ = enqueue_task_sync(
+                f"creator_sync_{norm_mode}",
+                {"uid": uid_val, "mode": norm_mode, "batch_size": batch_size},
+                priority=0,
+                coalesce=True,
+                source="full_sync",
+            )
+            tids.append(tid)
+
+        TaskRepository.patch_payload(task_id, {"enqueued_task_ids": tids, "enqueued_count": len(tids)})
+        await self.finalize_success(
+            f"已投递 {len(tids)} 位创作者到自动同步队列",
+            result_summary={"success": 0, "failed": 0, "skipped": 0, "total": 0},
+        )
 
     async def _fetch_interval_for_uid(self, uid: str) -> str | None:
         def _fetch():

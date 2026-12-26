@@ -27,7 +27,8 @@ from media_tools.store.db import get_db_path, open_db_connection
 logger = logging.getLogger(__name__)
 
 LEDGER_SETTING_KEY = "task_ledger_enabled"
-
+MANAGED_BY_KEY = "managed_by"
+MANAGED_BY_VALUE = "auto_queue"
 ITEM_COMPLETED = "completed"
 ITEM_SKIPPED = "skipped"
 ITEM_FAILED = "failed"
@@ -72,6 +73,10 @@ RUNTIME_PAYLOAD_KEYS = frozenset(
         "cleanup_deleted_count",
         "export_file",
         "export_status",
+        "pending_modes",
+        "debt_aweme_ids",
+        "suspend_reason",
+        "coalesce_sources",
     }
 )
 
@@ -110,6 +115,30 @@ def is_ledger_enabled() -> bool:
         return get_runtime_setting_bool(LEDGER_SETTING_KEY, False)
     except Exception:  # noqa: BLE001 - 配置读取异常时安全回退旧路径
         return False
+
+
+def is_pipeline_managed_payload(payload: dict[str, Any] | str | None) -> bool:
+    data = _parse_payload(payload)
+    return data.get(MANAGED_BY_KEY) == MANAGED_BY_VALUE
+
+
+def is_task_pipeline_managed(task_id: str) -> bool:
+    if not task_id:
+        return False
+    conn = None
+    try:
+        conn = open_db_connection()
+        row = conn.execute("SELECT payload FROM task_queue WHERE task_id = ?", (task_id,)).fetchone()
+        return bool(row) and is_pipeline_managed_payload(row["payload"])
+    except sqlite3.Error:
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def should_use_ledger(task_id: str) -> bool:
+    return is_ledger_enabled() or is_task_pipeline_managed(task_id)
 
 
 def _now_iso() -> str:
@@ -174,7 +203,7 @@ def extract_original_params(payload: dict[str, Any] | None) -> dict[str, Any]:
 def clean_request_params(request_params: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(request_params, dict):
         return {}
-    return {k: v for k, v in request_params.items() if k not in ("msg", "params", "_retry_count", "_resumed")}
+    return {k: v for k, v in request_params.items() if k not in RUNTIME_PAYLOAD_KEYS and k != MANAGED_BY_KEY}
 
 
 def build_initial_payload(
@@ -414,6 +443,8 @@ def serialize_task(task_row: dict[str, Any] | sqlite3.Row, items: list[dict[str,
         out["revision"] = int(row["revision"])
     else:
         out["revision"] = 0
+    if payload.get("suspend_reason"):
+        out["suspend_reason"] = payload["suspend_reason"]
     return out
 
 
@@ -502,7 +533,7 @@ def upsert_item_in_conn(
         ON CONFLICT(task_id, aweme_id) DO UPDATE SET
             title = CASE WHEN excluded.title != '' THEN excluded.title ELSE task_items.title END,
             stage = CASE WHEN excluded.stage != '' THEN excluded.stage ELSE task_items.stage END,
-            status = COALESCE(excluded.status, task_items.status),
+            status = CASE WHEN ? THEN task_items.status ELSE excluded.status END,
             attempts = task_items.attempts + ?,
             error_type = CASE
                 WHEN ? THEN NULL
@@ -536,6 +567,7 @@ def upsert_item_in_conn(
             now,
             clean_bytes_done,
             clean_bytes_total,
+            1 if status is None else 0,
             max(0, int(attempts_delta or 0)),
             1 if clear_error else 0,
             1 if clear_error else 0,
@@ -553,6 +585,7 @@ def _merge_runtime_payload(
     subtasks: list | None,
     stage: str | None,
     pipeline_progress: dict | None,
+    extra_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     base = _parse_payload(existing_raw)
     if msg is not None:
@@ -573,6 +606,8 @@ def _merge_runtime_payload(
         if pipeline_progress:
             pp.update(pipeline_progress)
         base["pipeline_progress"] = pp
+    if extra_payload:
+        base.update(extra_payload)
     # params 快照兜底：老任务首次在开关开启下被写入时补建
     if "params" not in base:
         base["params"] = extract_original_params(base)
@@ -599,6 +634,7 @@ def write_task_state_in_conn(
     reset_items_to_pending: bool = False,
     clear_error: bool = False,
     bump: bool = True,
+    extra_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """在调用方事务内统一写 task_queue，并返回提交后待广播的序列化快照。
 
@@ -611,7 +647,7 @@ def write_task_state_in_conn(
         if not insert_if_missing:
             return None
         st = status or "RUNNING"
-        payload = _merge_runtime_payload(None, msg, result_summary, subtasks, stage, pipeline_progress)
+        payload = _merge_runtime_payload(None, msg, result_summary, subtasks, stage, pipeline_progress, extra_payload)
         payload_str = json.dumps(payload, ensure_ascii=False)
         prog = 1.0 if st == "COMPLETED" else float(progress or 0.0)
         conn.execute(
@@ -640,7 +676,7 @@ def write_task_state_in_conn(
         new_progress = float(progress)
     new_progress = min(1.0, max(0.0, new_progress))
 
-    merged = _merge_runtime_payload(row["payload"], msg, result_summary, subtasks, stage, pipeline_progress)
+    merged = _merge_runtime_payload(row["payload"], msg, result_summary, subtasks, stage, pipeline_progress, extra_payload)
     eff_stage = stage or (merged.get("pipeline_progress") or {}).get("stage") or ""
     merged["pipeline_progress"] = {
         **(merged.get("pipeline_progress") if isinstance(merged.get("pipeline_progress"), dict) else {}),

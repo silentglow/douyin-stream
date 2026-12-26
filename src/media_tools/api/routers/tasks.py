@@ -80,12 +80,19 @@ async def trigger_pipeline(req: PipelineRequest):
 def _serialize_tasks_for_response(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     from media_tools.scheduler import ledger as task_ledger
 
-    if task_ledger.is_ledger_enabled():
-        items_map = task_ledger.load_items_map_sync([r["task_id"] for r in rows])
-        return [task_ledger.serialize_task(r, items_map.get(r["task_id"], [])) for r in rows]
+    ledger_on = task_ledger.is_ledger_enabled()
+    ids_to_serialize = [
+        r["task_id"] for r in rows if ledger_on or task_ledger.is_pipeline_managed_payload(r.get("payload"))
+    ]
+    items_map = task_ledger.load_items_map_sync(ids_to_serialize) if ids_to_serialize else {}
+    out: list[dict[str, Any]] = []
     for r in rows:
-        r.pop("revision", None)
-    return rows
+        if ledger_on or task_ledger.is_pipeline_managed_payload(r.get("payload")):
+            out.append(task_ledger.serialize_task(r, items_map.get(r["task_id"], [])))
+        else:
+            r.pop("revision", None)
+            out.append(r)
+    return out
 
 
 @router.get("/active")
@@ -126,10 +133,10 @@ def get_task_history():
 
         if task_ledger.is_ledger_enabled():
             return _serialize_tasks_for_response(TaskRepository.list_recent(200))
-        tasks = TaskRepository.list_recent(200)
+        tasks = _serialize_tasks_for_response(TaskRepository.list_recent(200))
         for task in tasks:
-            task.pop("revision", None)
-            _enrich_task_with_pipeline_progress(task)
+            if not task_ledger.is_pipeline_managed_payload(task.get("payload")):
+                _enrich_task_with_pipeline_progress(task)
         return tasks
     except sqlite3.Error:
         logger.exception("get_task_history failed")
@@ -201,6 +208,8 @@ def get_task_status(task_id: str = Path(..., min_length=1, max_length=128)):
         task = TaskRepository.find_by_id(task_id)
         if task:
             if task_ledger.is_ledger_enabled():
+                return _serialize_tasks_for_response([task])[0]
+            if task_ledger.is_pipeline_managed_payload(task.get("payload")):
                 return _serialize_tasks_for_response([task])[0]
             task.pop("revision", None)
             _enrich_task_with_pipeline_progress(task)
@@ -277,13 +286,23 @@ async def resume_task(task_id: str = Path(..., min_length=1, max_length=128)):
             original_params = {}
         if not isinstance(original_params, dict):
             raise HTTPException(status_code=400, detail="任务原始参数无效，无法恢复")
+        from media_tools.core.config import is_auto_pipeline_enabled
         from media_tools.scheduler import ledger as task_ledger
 
-        if task_ledger.is_ledger_enabled():
-            original_params = task_ledger.extract_original_params(original_params)
-        else:
-            for transient_key in ("msg", "result_summary", "subtasks", "total", "completed", "failed", "pipeline_progress"):
-                original_params.pop(transient_key, None)
+        if task_ledger.is_pipeline_managed_payload(original_params) and is_auto_pipeline_enabled():
+            from media_tools.scheduler.pipeline_queue import requeue_task
+
+            clear_task_pause_request(task_id)
+            clear_cancel_event(task_id)
+            await requeue_task(
+                task_id,
+                preserve_completed=True,
+                next_run_delay=0.0,
+                clear_suspend=True,
+            )
+            return {"task_id": task_id, "status": "queued", "message": "任务已恢复并加入队列"}
+
+        original_params = task_ledger.extract_original_params(original_params)
 
         clear_task_pause_request(task_id)
         clear_cancel_event(task_id)
@@ -348,7 +367,17 @@ async def set_auto_retry(task_id: str, enabled: bool = True):
 @router.put("/{task_id}/priority")
 async def update_task_priority(task_id: str, priority: int):
     try:
-        TaskRepository.update_priority(task_id, priority)
+        from media_tools.scheduler import ledger as task_ledger
+
+        ok = TaskRepository.update_priority(task_id, priority)
+        if not ok:
+            raise HTTPException(status_code=404, detail="任务不存在")
+
+        if task_ledger.should_use_ledger(task_id):
+            with task_ledger.ledger_conn() as conn:
+                snap = task_ledger.refresh_serialized_in_conn(conn, task_id)
+            if snap:
+                await task_ledger.broadcast_serialized(snap)
 
         await manager.broadcast(
             {
@@ -360,7 +389,12 @@ async def update_task_priority(task_id: str, priority: int):
             }
         )
 
+        from media_tools.scheduler.pipeline_queue import wake_pipeline_dispatcher_threadsafe
+
+        wake_pipeline_dispatcher_threadsafe()
         return {"status": "success", "message": "任务优先级已更新"}
+    except HTTPException:
+        raise
     except (sqlite3.Error, OSError, RuntimeError) as e:
         logger.exception(f"update_task_priority failed for {task_id}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -375,18 +409,41 @@ async def rerun_task(task_id: str):
 
         task_type, payload_str, current_status = TaskRepository.get_task_type_payload_status(task_id)
 
-        if current_status not in ("FAILED", "CANCELLED", "PAUSED"):
-            raise HTTPException(status_code=409, detail=f"当前状态 {current_status} 不能重新运行")
-
         try:
             original_params = json.loads(payload_str) if payload_str else {}
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError, ValueError):
+            original_params = {}
+        if not isinstance(original_params, dict):
             original_params = {}
 
         from media_tools.scheduler import ledger as task_ledger
 
+        is_managed = task_ledger.is_pipeline_managed_payload(original_params)
+        allowed_statuses = ("FAILED", "CANCELLED", "PAUSED", "PARTIAL_FAILED", "COMPLETED") if is_managed else (
+            "FAILED",
+            "CANCELLED",
+            "PAUSED",
+        )
+        if current_status not in allowed_statuses:
+            raise HTTPException(status_code=409, detail=f"当前状态 {current_status} 不能重新运行")
+
+        from media_tools.core.config import is_auto_pipeline_enabled
+
+        if is_managed and is_auto_pipeline_enabled():
+            from media_tools.scheduler.pipeline_queue import requeue_task
+
+            clear_task_pause_request(task_id)
+            clear_cancel_event(task_id)
+            await requeue_task(
+                task_id,
+                preserve_completed=False,
+                next_run_delay=0.0,
+                clear_suspend=True,
+            )
+            return {"task_id": task_id, "status": "queued", "message": "任务已重新加入队列"}
+
+        original_params = task_ledger.extract_original_params(original_params)
         if task_ledger.is_ledger_enabled():
-            original_params = task_ledger.extract_original_params(original_params)
             snap = await task_ledger.reset_for_rerun(
                 task_id,
                 task_type or "pipeline",
@@ -398,9 +455,6 @@ async def rerun_task(task_id: str):
                 raise HTTPException(status_code=409, detail=f"当前状态 {current_status} 不能重新运行")
             return await _start_task_worker(task_id, task_type, original_params)
 
-        original_params.pop("msg", None)
-        original_params.pop("result_summary", None)
-        original_params.pop("subtasks", None)
         original_params["_resumed"] = True
 
         TaskRepository.mark_running(task_id, 0.0)
@@ -426,8 +480,7 @@ async def retry_task(task_id: str):
             original_params = {}
         from media_tools.scheduler import ledger as task_ledger
 
-        if task_ledger.is_ledger_enabled():
-            original_params = task_ledger.extract_original_params(original_params)
+        original_params = task_ledger.extract_original_params(original_params)
 
         return await _retry_task_worker(task_id, task_type, original_params)
 
@@ -610,6 +663,7 @@ async def trigger_creator_download(req: CreatorDownloadRequest):
             "uid": req.uid,
             "mode": req.mode,
             "batch_size": req.batch_size,
+            "priority": req.priority,
         },
     )
 
@@ -623,6 +677,7 @@ async def trigger_full_sync(req: FullSyncRequest):
         {
             "mode": req.mode,
             "batch_size": req.batch_size,
+            "priority": req.priority,
         },
     )
 

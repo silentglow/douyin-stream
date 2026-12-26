@@ -325,6 +325,8 @@ def _save_single_video_metadata(video: dict, nickname: str = "") -> int:
 
 def _get_user_info_from_db(sec_user_id: str) -> tuple[str, str, int]:
     """Return uid, nickname and Douyin-reported aweme_count when available."""
+    if not sec_user_id:
+        return "", "", 0
     try:
         from media_tools.store.db import get_db_connection
 
@@ -333,10 +335,6 @@ def _get_user_info_from_db(sec_user_id: str) -> tuple[str, str, int]:
                 f"SELECT {select_columns} FROM user_info_web WHERE sec_user_id = ? LIMIT 1",
                 (sec_user_id,),
             )
-            row = cursor.fetchone()
-            if row:
-                return row
-            cursor.execute(f"SELECT {select_columns} FROM user_info_web ORDER BY ROWID DESC LIMIT 1")
             return cursor.fetchone()
 
         with get_db_connection() as conn:

@@ -15,7 +15,9 @@ def create_table(conn: sqlite3.Connection) -> None:
         start_time DATETIME,
         end_time DATETIME,
         cancel_requested INTEGER DEFAULT 0,
-        auto_retry INTEGER DEFAULT 0
+        auto_retry INTEGER DEFAULT 0,
+        priority INTEGER NOT NULL DEFAULT 0,
+        next_run_at DATETIME
     )
     """)
 

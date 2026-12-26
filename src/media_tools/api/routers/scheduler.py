@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 # Initialize scheduler (started by startup_scheduler() on app lifespan)
 scheduler = BackgroundScheduler()
-SYSTEM_JOB_IDS = {"__stale_task_cleanup__", "__auto_claim_qwen_quota__"}
+SYSTEM_JOB_IDS = {"__stale_task_cleanup__", "__auto_claim_qwen_quota__", "__auto_creator_sync__"}
 
 
 class ScheduleRequest(BaseModel):
@@ -30,6 +30,40 @@ class ToggleRequest(BaseModel):
 def _run_scan_all_following():
     """The actual job executed by the scheduler"""
     logger.info("Running scheduled task: full sync all following")
+    from media_tools.core.config import is_auto_pipeline_enabled
+
+    if is_auto_pipeline_enabled():
+        from media_tools.scheduler.pipeline_queue import enqueue_task_sync, wake_pipeline_dispatcher_threadsafe
+
+        enqueued = 0
+        try:
+            with get_db_connection() as conn:
+                rows = conn.execute(
+                    "SELECT uid FROM creators WHERE COALESCE(platform, 'douyin') = 'douyin' "
+                    "AND COALESCE(sync_status, 'active') != 'deleted'"
+                ).fetchall()
+            uids = [str(r[0] if not isinstance(r, dict) else r["uid"] or "").strip() for r in rows]
+            for uid in uids:
+                if not uid:
+                    continue
+                try:
+                    enqueue_task_sync(
+                        "creator_sync_incremental",
+                        {"uid": uid, "mode": "incremental"},
+                        priority=0,
+                        coalesce=True,
+                        source="schedule",
+                    )
+                    enqueued += 1
+                except (sqlite3.Error, ValueError) as exc:
+                    logger.warning("定时全量扫描投递创作者失败 uid=%s: %s", uid, exc)
+            wake_pipeline_dispatcher_threadsafe()
+        except (sqlite3.Error, OSError) as exc:
+            logger.error("定时全量扫描读取创作者失败: %s", exc)
+            return {"status": "error", "message": str(exc)}
+        logger.info("定时全量扫描已投递 %s 位创作者到持久队列", enqueued)
+        return {"status": "success", "enqueued": enqueued}
+
     try:
         from media_tools.platform.douyin import download_all
 
@@ -124,8 +158,50 @@ def _register_system_jobs() -> None:
         from datetime import timedelta
 
         from media_tools.core import background as _bg
+        from media_tools.core.config import is_auto_pipeline_enabled
         from media_tools.creators.sync import CreatorSyncWorker
         from media_tools.scheduler.repository import TaskRepository
+
+        if is_auto_pipeline_enabled():
+            from media_tools.scheduler.pipeline_queue import enqueue_task_sync, wake_pipeline_dispatcher_threadsafe
+
+            with get_db_connection() as conn:
+                creator_columns = get_table_columns(conn, "creators")
+                if "auto_sync" not in creator_columns:
+                    return
+                rows = conn.execute("SELECT uid, last_fetch_time FROM creators WHERE auto_sync = 1").fetchall()
+
+            now = datetime.now(UTC)
+            sync_threshold = timedelta(hours=6)
+            enqueued_count = 0
+            for row in rows:
+                uid = str(row[0] if not isinstance(row, dict) else row["uid"] or "").strip()
+                last_fetch = row[1] if not isinstance(row, dict) else row["last_fetch_time"]
+                if not uid:
+                    continue
+                if last_fetch:
+                    try:
+                        fetch_dt = datetime.fromisoformat(str(last_fetch).replace("Z", "+00:00"))
+                        if fetch_dt.tzinfo is None:
+                            fetch_dt = fetch_dt.replace(tzinfo=UTC)
+                        if now - fetch_dt < sync_threshold:
+                            continue
+                    except (ValueError, OSError):
+                        pass
+                try:
+                    enqueue_task_sync(
+                        "creator_sync_incremental",
+                        {"uid": uid, "mode": "incremental"},
+                        priority=0,
+                        coalesce=True,
+                        source="auto_sync_30m",
+                    )
+                    enqueued_count += 1
+                except (sqlite3.Error, ValueError) as exc:
+                    logger.warning("[自动同步] 投递创作者失败 %s: %s", uid, exc)
+            wake_pipeline_dispatcher_threadsafe()
+            logger.info("[自动同步] 本轮向持久队列投递/合并 %s 位自动同步创作者", enqueued_count)
+            return
 
         # 派发到主 loop 上跑 worker，避免在 APScheduler 线程起子 loop 让
         # `_active_tasks` 注册的 Task 对象绑定在已关闭的 loop 上（用户点 cancel 时

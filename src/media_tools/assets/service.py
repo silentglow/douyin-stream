@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from media_tools.assets.local import LOCAL_CREATOR_UID
 from media_tools.logger import get_logger
-from media_tools.store.db import get_db_connection, get_table_columns, update_fts_for_asset
+from media_tools.store.db import get_db_connection, get_table_columns, open_db_connection, update_fts_for_asset
 
 logger = get_logger(__name__)
 
@@ -120,7 +121,8 @@ class MediaAssetService:
 
         Returns: 受影响的行数。
         """
-        from media_tools.core.config import get_download_path
+        from media_tools.common.paths import get_transcripts_path
+        from media_tools.core.config import get_download_path, load_pipeline_config
 
         try:
             downloads_root = get_download_path()
@@ -176,6 +178,108 @@ class MediaAssetService:
                 return cur.rowcount or 0
         except sqlite3.Error as e:
             logger.warning(f"mark_archived({video_path}) 失败: {e}")
+            return 0
+
+    @staticmethod
+    def archive_completed_transcript(
+        video_path: Path,
+        *,
+        asset_id: str | None = None,
+        transcript_path: Path | None = None,
+    ) -> int:
+        """仅在文稿已落盘且 DB 记录 transcript_status='completed' 时归档视频。
+
+        若传入 transcript_path 且文件确实存在，会在同一事务内补齐 transcript 记录，
+        避免归档与文稿状态不一致。返回确认处于 archived 且文稿 completed 的行数；
+        返回 0 表示绝不可删除源视频文件。
+        """
+        from media_tools.common.paths import get_transcripts_path
+        from media_tools.core.config import get_download_path
+
+        if transcript_path is None or not Path(transcript_path).is_file():
+            logger.warning("拒绝归档 %s：文稿文件不存在 (%s)", video_path, transcript_path)
+            return 0
+
+        try:
+            downloads_root = Path(get_download_path())
+            resolved = Path(video_path).resolve()
+            try:
+                rel = str(resolved.relative_to(downloads_root.resolve()))
+            except ValueError:
+                rel = Path(video_path).name
+            absolute = str(resolved)
+            basename_like = f"%/{_escape_like(Path(video_path).name)}"
+            now = datetime.now().isoformat()
+            transcripts_base = get_transcripts_path().resolve()
+            resolved_tp = Path(transcript_path).resolve()
+            transcript_name = resolved_tp.name
+            try:
+                transcript_name = str(resolved_tp.relative_to(transcripts_base))
+            except ValueError:
+                logger.warning("拒绝归档 %s：文稿不在文稿根目录内 (%s)", video_path, transcript_path)
+                return 0
+
+            conn = open_db_connection()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                has_source_url = "source_url" in get_table_columns(conn, "media_assets")
+                if asset_id:
+                    where_sql = "asset_id = ?"
+                    params_base: list[Any] = [str(asset_id)]
+                else:
+                    path_conds = ["video_path = ?"]
+                    params_base = [rel]
+                    if has_source_url:
+                        path_conds.append("source_url = ?")
+                        params_base.append(absolute)
+                    path_conds.append("video_path LIKE ? ESCAPE '\\'")
+                    params_base.append(basename_like)
+                    where_sql = "(" + " OR ".join(path_conds) + ")"
+
+                conn.execute(
+                    f"""
+                    UPDATE media_assets
+                    SET transcript_status = 'completed',
+                        transcript_path = ?,
+                        transcript_last_error = NULL,
+                        update_time = ?
+                    WHERE {where_sql}
+                    """,
+                    (transcript_name, now, *params_base),
+                )
+                rows = conn.execute(f"SELECT asset_id, video_status, transcript_status, transcript_path FROM media_assets WHERE {where_sql}", tuple(params_base)).fetchall()
+                eligible_ids = [
+                    r["asset_id"]
+                    for r in rows
+                    if r["transcript_status"] == "completed" and str(r["transcript_path"] or "")
+                ]
+                if not eligible_ids:
+                    conn.rollback()
+                    return 0
+                placeholders = ",".join(["?"] * len(eligible_ids))
+                conn.execute(
+                    f"""
+                    UPDATE media_assets
+                    SET video_status = 'archived', update_time = ?
+                    WHERE asset_id IN ({placeholders}) AND video_status IN ('downloaded', 'pending', 'archived')
+                    """,
+                    (now, *eligible_ids),
+                )
+                verified = conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM media_assets WHERE asset_id IN ({placeholders}) "
+                    "AND video_status = 'archived' AND transcript_status = 'completed' AND COALESCE(transcript_path, '') != ''",
+                    tuple(eligible_ids),
+                ).fetchone()
+                conn.commit()
+                return int(verified["cnt"] or 0) if verified else 0
+            except Exception:  # noqa: BLE001 - 回滚归档事务后原样抛出，由外层安全降级
+                with suppress(sqlite3.Error):
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError, ValueError) as e:
+            logger.warning("archive_completed_transcript(%s) 失败: %s", video_path, e)
             return 0
 
     @staticmethod

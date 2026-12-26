@@ -305,7 +305,7 @@ class TaskRepository:
             return
         from media_tools.scheduler import ledger as task_ledger
 
-        if task_ledger.is_ledger_enabled():
+        if task_ledger.should_use_ledger(task_id):
             serialized: dict[str, Any] | None = None
             with task_ledger.ledger_conn() as conn:
                 row = conn.execute("SELECT payload FROM task_queue WHERE task_id = ?", (task_id,)).fetchone()
@@ -384,15 +384,22 @@ class TaskRepository:
             conn.commit()
 
     @staticmethod
-    def update_priority(task_id: str, priority: int) -> None:
+    def update_priority(task_id: str, priority: int) -> bool:
         """更新任务优先级"""
         now = datetime.now().isoformat()
         with get_db_connection() as conn:
-            conn.execute(
-                "UPDATE task_queue SET priority = ?, update_time = ? WHERE task_id = ?",
-                (priority, now, task_id),
-            )
+            try:
+                cur = conn.execute(
+                    "UPDATE task_queue SET priority = ?, update_time = ?, revision = COALESCE(revision, 0) + 1 WHERE task_id = ?",
+                    (priority, now, task_id),
+                )
+            except sqlite3.OperationalError:
+                cur = conn.execute(
+                    "UPDATE task_queue SET priority = ?, update_time = ? WHERE task_id = ?",
+                    (priority, now, task_id),
+                )
             conn.commit()
+            return (cur.rowcount or 0) > 0
 
     # ---------- DELETE ----------
 

@@ -174,6 +174,14 @@ class BaseWorker:
     # 内部钩子（子类可按需覆盖）
     # ------------------------------------------------------------------
     async def _handle_cancelled(self) -> None:
+        from media_tools.core import background
+
+        if background.is_shutting_down():
+            try:
+                await _mark_task_cancelled(self._task_id, self.task_type)
+            finally:
+                clear_task_pause_request(self._task_id)
+            return
         if is_task_pause_requested(self._task_id):
             try:
                 await _mark_task_paused(self._task_id, self.task_type)
@@ -183,6 +191,12 @@ class BaseWorker:
         await _mark_task_cancelled(self._task_id, self.task_type)
 
     async def _handle_exception(self, exc: Exception) -> None:
+        from media_tools.core import background
+
+        if background.is_shutting_down():
+            await _mark_task_cancelled(self._task_id, self.task_type)
+            clear_task_pause_request(self._task_id)
+            return
         if is_task_pause_requested(self._task_id):
             # Some download backends surface a cooperative cancellation as a normal
             # RuntimeError. Preserve the user-requested PAUSED state in that case.

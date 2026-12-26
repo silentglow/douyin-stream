@@ -121,6 +121,10 @@ async def check_cookie(req: CookieCheckRequest | None = None):
         from media_tools.accounts.repository import persist_nickname
 
         persist_nickname("douyin", account_id, result.nickname)
+    if result.valid:
+        from media_tools.scheduler.pipeline_queue import notify_douyin_cookie_available
+
+        notify_douyin_cookie_available()
     return {"status": "success", "source": source, "result": result.to_dict()}
 
 

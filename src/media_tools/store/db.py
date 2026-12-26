@@ -1,3 +1,4 @@
+import os
 import re
 import sqlite3
 import threading
@@ -51,6 +52,20 @@ def get_table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return columns
 
 
+def get_table_pk_columns(conn: sqlite3.Connection, table: str) -> list[str]:
+    safe_table = _check_table_name(table)
+    rows = conn.execute("PRAGMA table_info(" + safe_table + ")").fetchall()
+    pk_entries: list[tuple[int, str]] = []
+    for row in rows:
+        if isinstance(row, sqlite3.Row):
+            pk_pos, name = int(row["pk"] or 0), str(row["name"])
+        else:
+            pk_pos, name = int(row[5] or 0), str(row[1])
+        if pk_pos > 0:
+            pk_entries.append((pk_pos, name))
+    return [name for _, name in sorted(pk_entries)]
+
+
 # --- Resolved DB path ---
 _db_path: str | None = None
 
@@ -58,8 +73,12 @@ _db_path: str | None = None
 def get_db_path() -> str:
     global _db_path
     if _db_path is None:
-        project_root = Path(__file__).resolve().parents[3]
-        default = project_root / "data" / "media_tools.db"
+        env_path = os.environ.get("MEDIA_TOOLS_DB_PATH", "").strip()
+        if env_path:
+            default = Path(env_path).expanduser()
+        else:
+            project_root = Path(__file__).resolve().parents[3]
+            default = project_root / "data" / "media_tools.db"
         default.parent.mkdir(parents=True, exist_ok=True)
         _db_path = str(default)
     return _db_path
@@ -252,6 +271,9 @@ def init_db(db_path: str | None = None) -> None:
     try:
         init_schema(conn)
         run_migrations(conn)
+        from .migrations._004_phase3_automation import ensure_user_info_web_structure
+
+        ensure_user_info_web_structure(conn)
         from .fts import _ensure_fts_table
 
         _ensure_fts_table(conn)

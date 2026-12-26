@@ -116,7 +116,8 @@ def test_migration_is_additive_and_idempotent(tmp_path: Path):
         "local_path",
         "updated_at",
     }
-    assert versions == [1, 2, 3]
+    assert versions == [1, 2, 3, 4]
+    assert {"priority", "next_run_at"} <= tq_cols
 
 
 def test_migration_on_legacy_db_only_adds(tmp_path: Path):
@@ -145,6 +146,12 @@ def test_migration_on_legacy_db_only_adds(tmp_path: Path):
     row = conn.execute("SELECT status, progress, payload, revision FROM task_queue WHERE task_id='old1'").fetchone()
     assert row == ("COMPLETED", 1.0, '{"url":"u"}', 0)
     assert conn.execute("SELECT name FROM sqlite_master WHERE name='task_items'").fetchone() is not None
+    assert {"priority", "next_run_at"} <= {
+        r[1] for r in conn.execute("PRAGMA table_info(task_queue)").fetchall()
+    }
+    assert conn.execute("SELECT name FROM sqlite_master WHERE name='user_info_web'").fetchone() is not None
+    versions = [r[0] for r in conn.execute("SELECT version FROM schema_version ORDER BY version").fetchall()]
+    assert versions == [1, 2, 3, 4]
     conn.close()
 
 
