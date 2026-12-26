@@ -259,7 +259,32 @@ def _item_to_file_entry(item: dict[str, Any], live_stage_map: dict[str, str]) ->
     title = item.get("title") or item.get("aweme_id") or ""
     entry: dict[str, Any] = {"title": title, "status": st}
     if st == ITEM_RUNNING:
-        entry["stage"] = live_stage_map.get(str(title)) or STAGE_LABELS.get(stage_code, "处理中")
+        stage_text = live_stage_map.get(str(title)) or STAGE_LABELS.get(stage_code, "处理中")
+        bytes_done = item.get("bytes_done")
+        bytes_total = item.get("bytes_total")
+        if stage_code == "downloading" and bytes_total and int(bytes_total) > 0:
+            done_val = max(0, int(bytes_done or 0))
+            total_val = int(bytes_total)
+            pct = min(100, int(done_val * 100 / total_val))
+            # 实时字节百分比优先于旧 worker 写入的泛化文案（如“下载中”），
+            # 使前端无需改动即可在 running 行右侧展示真实单文件进度。
+            if not live_stage_map.get(str(title)) or "%" not in live_stage_map[str(title)]:
+                stage_text = f"下载中 {pct}%"
+            entry["bytes_done"] = done_val
+            entry["bytes_total"] = total_val
+            entry["current_progress"] = pct
+        elif stage_code == "downloading" and bytes_done and int(bytes_done) > 0:
+            done_val = int(bytes_done)
+            mb = done_val / (1024 * 1024)
+            if mb >= 1:
+                entry["stage"] = f"下载中 {mb:.1f}MB"
+            else:
+                entry["stage"] = f"下载中 {done_val}B"
+            entry["bytes_done"] = done_val
+        else:
+            entry["stage"] = stage_text
+        if "stage" not in entry:
+            entry["stage"] = stage_text
     elif st == ITEM_FAILED:
         err = item.get("error_msg") or "失败"
         entry["error"] = err
@@ -319,6 +344,14 @@ def serialize_task(task_row: dict[str, Any] | sqlite3.Row, items: list[dict[str,
         }
         if current_running:
             dl_counter["current_title"] = current_running.get("title") or ""
+            c_total = current_running.get("bytes_total")
+            c_done = current_running.get("bytes_done")
+            if c_total and int(c_total) > 0:
+                done_val = max(0, int(c_done or 0))
+                total_val = int(c_total)
+                dl_counter["bytes_done"] = done_val
+                dl_counter["bytes_total"] = total_val
+                dl_counter["current_progress"] = min(100, int(done_val * 100 / total_val))
         elif isinstance(pp.get("download"), dict) and pp["download"].get("current_title"):
             dl_counter["current_title"] = pp["download"]["current_title"]
         pp["download"] = dl_counter
@@ -446,6 +479,8 @@ def upsert_item_in_conn(
     attempts_delta: int = 0,
     clear_error: bool = False,
     reset_local_path: bool = False,
+    bytes_done: int | None = None,
+    bytes_total: int | None = None,
 ) -> None:
     key = str(aweme_id or "").strip()
     if not task_id or not key:
@@ -455,12 +490,15 @@ def upsert_item_in_conn(
     now = _now_iso()
     clean_title = str(title) if title else ""
     clean_stage = normalize_stage(stage, "") if stage else ""
+    clean_bytes_done = max(0, int(bytes_done)) if bytes_done is not None else 0
+    clean_bytes_total = max(0, int(bytes_total)) if bytes_total is not None else 0
     conn.execute(
         """
         INSERT INTO task_items (
             task_id, aweme_id, title, stage, status,
-            attempts, error_type, error_msg, local_path, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            attempts, error_type, error_msg, local_path, updated_at,
+            bytes_done, bytes_total
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(task_id, aweme_id) DO UPDATE SET
             title = CASE WHEN excluded.title != '' THEN excluded.title ELSE task_items.title END,
             stage = CASE WHEN excluded.stage != '' THEN excluded.stage ELSE task_items.stage END,
@@ -481,6 +519,8 @@ def upsert_item_in_conn(
                 WHEN excluded.local_path IS NOT NULL THEN excluded.local_path
                 ELSE task_items.local_path
             END,
+            bytes_done = CASE WHEN ? THEN excluded.bytes_done ELSE task_items.bytes_done END,
+            bytes_total = CASE WHEN ? THEN excluded.bytes_total ELSE task_items.bytes_total END,
             updated_at = excluded.updated_at
         """,
         (
@@ -494,10 +534,14 @@ def upsert_item_in_conn(
             error_msg,
             str(local_path) if local_path else None,
             now,
+            clean_bytes_done,
+            clean_bytes_total,
             max(0, int(attempts_delta or 0)),
             1 if clear_error else 0,
-            1 if (clear_error or error_msg is not None) else 0,
+            1 if clear_error else 0,
             1 if reset_local_path else 0,
+            1 if bytes_done is not None else 0,
+            1 if bytes_total is not None else 0,
         ),
     )
 
@@ -956,6 +1000,8 @@ def upsert_items_sync(
                 attempts_delta=int(e.get("attempts_delta") or 0),
                 clear_error=bool(e.get("clear_error")) or (e.get("status") in (ITEM_COMPLETED, ITEM_RUNNING)),
                 reset_local_path=bool(e.get("reset_local_path")),
+                bytes_done=e.get("bytes_done"),
+                bytes_total=e.get("bytes_total"),
             )
         bump_revision_in_conn(conn, task_id)
         if progress is not None or msg is not None or stage is not None or list_complete is not None or stage_extra is not None:

@@ -67,6 +67,7 @@ _RUNTIME_DEFAULTS: dict[str, str] = {
     "auto_delete": "true",
     "api_key": "",
     "export_format": "md",
+    "download_engine": "f2",
 }
 
 
@@ -176,6 +177,12 @@ def set_runtime_setting(key: str, value: str | bool | int) -> None:
     """设置运行时配置，写入 SystemSettings 表。"""
     str_value = ("true" if value else "false") if isinstance(value, bool) else str(value)
     _set_system_setting(key, str_value)
+
+
+def get_download_engine() -> str:
+    """抖音下载引擎开关：仅显式配置为 native 时启用新内核，其余一律回退 f2。"""
+    raw = str(get_runtime_setting("download_engine", "f2") or "").strip().lower()
+    return "native" if raw == "native" else "f2"
 
 
 # --- Config.yaml access (read-only for runtime) ---

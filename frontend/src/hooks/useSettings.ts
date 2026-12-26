@@ -68,6 +68,7 @@ export function useSettings() {
   const [autoDeleteVideo, setAutoDeleteVideo] = useState(true);
   const [autoTranscribe, setAutoTranscribe] = useState(true);
   const [exportFormat, setExportFormat] = useState('md');
+  const [downloadEngine, setDownloadEngine] = useState<'f2' | 'native'>('f2');
   const [transcriptOutputDir, setTranscriptOutputDir] = useState('');
   const [youtubeProxy, setYoutubeProxy] = useState('');
   const [bilibiliProxy, setBilibiliProxy] = useState('');
@@ -110,6 +111,7 @@ export function useSettings() {
     setAutoDeleteVideo(settings.global_settings.auto_delete);
     setAutoTranscribe(settings.global_settings.auto_transcribe);
     setExportFormat(settings.global_settings.export_format || 'md');
+    setDownloadEngine(settings.global_settings.download_engine === 'native' ? 'native' : 'f2');
     setTranscriptOutputDir(settings.global_settings.transcript_output_dir || '');
     setYoutubeProxy(settings.global_settings.youtube_proxy || '');
     setBilibiliProxy(settings.global_settings.bilibili_proxy || '');
@@ -468,6 +470,19 @@ export function useSettings() {
     }
   }, [exportFormat]);
 
+  const handleChangeDownloadEngine = useCallback(async (engine: string) => {
+    const prev = downloadEngine;
+    const next = engine === 'native' ? 'native' : 'f2';
+    setDownloadEngine(next);
+    try {
+      await updateGlobalSettings({ download_engine: next });
+      toast.success(next === 'native' ? '抖音下载引擎已切换为 Native' : '抖音下载引擎已切换为 F2');
+    } catch {
+      setDownloadEngine(prev);
+      toast.error('切换下载引擎失败');
+    }
+  }, [downloadEngine]);
+
   const handleSaveTranscriptOutputDir = useCallback(async () => {
     try {
       await updateGlobalSettings({ transcript_output_dir: transcriptOutputDir });
@@ -586,6 +601,7 @@ export function useSettings() {
     autoTranscribe,
     exportFormat,
     setExportFormat,
+    downloadEngine,
     transcriptOutputDir,
     setTranscriptOutputDir,
     youtubeProxy,
@@ -632,6 +648,7 @@ export function useSettings() {
     handleToggleAutoTranscribe,
     handleToggleAutoDelete,
     handleChangeExportFormat,
+    handleChangeDownloadEngine,
     handleSaveTranscriptOutputDir,
     handleSaveYoutubeProxy,
     handleSaveBilibiliProxy,

@@ -1,4 +1,4 @@
-import { Zap, Trash2, FileText, Globe } from 'lucide-react';
+import { Zap, Trash2, FileText, Globe, Download } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
 import { cn } from '@/lib/utils';
 import { SettingsGroup, SettingsItem } from '@/components/settings/SettingsLayout';
@@ -10,6 +10,8 @@ interface PreferenceSettingsSectionProps {
   handleToggleAutoDelete: (v: boolean) => void;
   exportFormat: string;
   handleChangeExportFormat: (v: string) => void;
+  downloadEngine: string;
+  handleChangeDownloadEngine: (v: string) => void;
   transcriptOutputDir: string;
   setTranscriptOutputDir: (v: string) => void;
   handleSaveTranscriptOutputDir: () => void;
@@ -28,6 +30,8 @@ export function PreferenceSettingsSection({
   handleToggleAutoDelete,
   exportFormat,
   handleChangeExportFormat,
+  downloadEngine,
+  handleChangeDownloadEngine,
   transcriptOutputDir,
   setTranscriptOutputDir,
   handleSaveTranscriptOutputDir,
@@ -81,6 +85,37 @@ export function PreferenceSettingsSection({
               {fmt.label}
             </button>
           ))}
+        </div>
+      </SettingsItem>
+      <SettingsItem
+        icon={<Download className="w-4 h-4 text-accent" />}
+        iconBg="bg-accent/10"
+        label="抖音下载引擎"
+        value={downloadEngine === 'native' ? 'Native' : 'F2'}
+      >
+        <div className="pt-3 space-y-2">
+          <div className="grid grid-cols-2 gap-2">
+            {([
+              { value: 'f2', label: 'F2（默认）' },
+              { value: 'native', label: 'Native（自研内核）' },
+            ] as const).map((opt) => (
+              <button
+                key={opt.value}
+                onClick={() => handleChangeDownloadEngine(opt.value)}
+                className={cn(
+                  "px-3 py-2 rounded-lg text-sm font-medium transition-all",
+                  downloadEngine === opt.value
+                    ? "bg-accent text-white"
+                    : "bg-sunken text-fg-primary hover:bg-black/[0.04]"
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div className="text-xs text-fg-muted">
+            Native 提供实时字节进度、原子落盘与即时取消；如需回退随时切回 F2。
+          </div>
         </div>
       </SettingsItem>
       <SettingsItem

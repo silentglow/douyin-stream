@@ -197,7 +197,8 @@ def build_pipeline_progress(
     transcribe_done, transcribe_total = _extract_result_summary_counts(payload)
     if transcribe_total <= 0:
         transcribe_total = download_total if task_type != "download" else 0
-    if transcribe_total > 0 and transcribe_done <= 0 and task_type == "pipeline" and overall > 0.4:
+    is_native_pp = isinstance(payload_pp, dict) and payload_pp.get("native") is True
+    if transcribe_total > 0 and transcribe_done <= 0 and task_type == "pipeline" and overall > 0.4 and not is_native_pp:
         transcribe_done = _estimate_count((overall - 0.4) / 0.6, transcribe_total)
 
     export_file, export_status = _extract_export_meta(payload)
@@ -232,7 +233,7 @@ def build_pipeline_progress(
         transcribe_current_video = str(transcribe_progress_data.get("current_video", ""))
         transcribe_account = str(transcribe_progress_data.get("current_account", ""))
 
-    return {
+    result: dict[str, Any] = {
         "stage": stage_str,
         "list": {"done": int(list_done), "total": int(list_total)},
         "audit": {"missing": int(missing)},
@@ -256,3 +257,17 @@ def build_pipeline_progress(
             "status": export_status,
         },
     }
+
+    # native 内核写入的是真实落盘/字节计数与逐作品文件行，REST 轮询不得用总进度比例估算覆盖。
+    if isinstance(payload_pp, dict) and payload_pp.get("native") is True:
+        result["native"] = True
+        pp_dl = payload_pp.get("download")
+        if isinstance(pp_dl, dict):
+            merged_dl = dict(result["download"])
+            merged_dl.update(pp_dl)
+            result["download"] = merged_dl
+        if isinstance(payload_pp.get("files"), list):
+            result["files"] = payload_pp["files"]
+        if isinstance(payload_pp.get("ledger"), dict):
+            result["ledger"] = payload_pp["ledger"]
+    return result

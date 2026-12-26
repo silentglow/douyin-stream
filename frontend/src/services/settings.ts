@@ -14,6 +14,7 @@ export const getSettings = async (signal?: AbortSignal): Promise<{
     transcript_output_dir: string;
     youtube_proxy: string;
     bilibili_proxy: string;
+    download_engine: string;
   };
   status_summary: {
     qwen_ready: boolean;
@@ -151,6 +152,7 @@ export type GlobalSettingsPatch = {
   transcript_output_dir?: string;
   youtube_proxy?: string;
   bilibili_proxy?: string;
+  download_engine?: string;
 };
 
 export const updateGlobalSettings = async (

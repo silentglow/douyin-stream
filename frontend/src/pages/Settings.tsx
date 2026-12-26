@@ -52,6 +52,7 @@ export default function Settings() {
     autoDeleteVideo,
     autoTranscribe,
     exportFormat,
+    downloadEngine,
     transcriptOutputDir,
     setTranscriptOutputDir,
     youtubeProxy,
@@ -96,6 +97,7 @@ export default function Settings() {
     handleToggleAutoTranscribe,
     handleToggleAutoDelete,
     handleChangeExportFormat,
+    handleChangeDownloadEngine,
     handleSaveTranscriptOutputDir,
     handleSaveYoutubeProxy,
     handleSaveBilibiliProxy,
@@ -175,6 +177,8 @@ export default function Settings() {
           handleToggleAutoDelete={handleToggleAutoDelete}
           exportFormat={exportFormat}
           handleChangeExportFormat={handleChangeExportFormat}
+          downloadEngine={downloadEngine}
+          handleChangeDownloadEngine={handleChangeDownloadEngine}
           transcriptOutputDir={transcriptOutputDir}
           setTranscriptOutputDir={setTranscriptOutputDir}
           handleSaveTranscriptOutputDir={handleSaveTranscriptOutputDir}

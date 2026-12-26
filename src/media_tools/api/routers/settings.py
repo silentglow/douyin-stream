@@ -14,6 +14,7 @@ from media_tools.accounts.status import claim_qwen_quota, get_qwen_account_statu
 from media_tools.bilibili.cookie_check import check_bilibili_cookie
 from media_tools.core.config import (
     get_app_config,
+    get_download_engine,
     get_runtime_setting,
     get_runtime_setting_bool,
     get_runtime_setting_int,
@@ -69,6 +70,7 @@ class GlobalSettingsRequest(BaseModel):
     transcript_output_dir: str | None = None
     youtube_proxy: str | None = None
     bilibili_proxy: str | None = None
+    download_engine: str | None = None
 
 
 class RemarkRequest(BaseModel):
@@ -128,6 +130,7 @@ def get_settings():
             "transcript_output_dir": transcript_output_dir,
             "youtube_proxy": youtube_proxy,
             "bilibili_proxy": bilibili_proxy,
+            "download_engine": get_download_engine(),
         },
         "status_summary": {
             "qwen_ready": qwen_ready,
@@ -366,6 +369,7 @@ def update_global_settings(req: GlobalSettingsRequest):
             and req.transcript_output_dir is None
             and req.youtube_proxy is None
             and req.bilibili_proxy is None
+            and req.download_engine is None
         ):
             raise HTTPException(status_code=400, detail="No fields to update")
         if req.concurrency is not None:
@@ -397,6 +401,11 @@ def update_global_settings(req: GlobalSettingsRequest):
             set_runtime_setting("youtube_proxy", req.youtube_proxy.strip())
         if req.bilibili_proxy is not None:
             set_runtime_setting("bilibili_proxy", req.bilibili_proxy.strip())
+        if req.download_engine is not None:
+            engine = req.download_engine.strip().lower()
+            if engine not in ("f2", "native"):
+                raise HTTPException(status_code=400, detail="download_engine must be one of: f2, native")
+            set_runtime_setting("download_engine", engine)
         return {"status": "success"}
     except HTTPException:
         raise

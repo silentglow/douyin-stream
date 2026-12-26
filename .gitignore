@@ -232,6 +232,8 @@ tests/*
 !tests/assets/**
 !tests/creators/
 !tests/creators/**
+!tests/download/
+!tests/download/**
 !tests/platform/
 !tests/platform/**
 !tests/scheduler/

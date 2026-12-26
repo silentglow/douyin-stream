@@ -52,6 +52,48 @@ class FullSyncWorker(BaseWorker):
 
             existing_source = "file" if mode == "full" else "file+db"
 
+            from media_tools.core.config import get_download_engine
+
+            if get_download_engine() == "native":
+                # native 全程在当前 loop 原生 await：取消（CancelledError / 停止标志）绝不进入 finally 写进度，
+                # 水位由 native 内核在完整成功时按 UTC CURRENT_TIMESTAMP 推进，这里不重复写本地时间格式。
+                from media_tools.download.native.service import native_download_by_url
+
+                sec_user_id = user.get("sec_user_id") or ""
+                profile_url = (
+                    f"https://www.douyin.com/user/{sec_user_id}"
+                    if sec_user_id.startswith("MS4w")
+                    else f"https://www.douyin.com/user/{uid or sec_user_id}"
+                )
+                try:
+                    result = await native_download_by_url(
+                        profile_url,
+                        max_counts=batch_size,
+                        skip_existing=skip_existing,
+                        interval=interval,
+                        existing_source=existing_source,
+                        task_id=task_id,
+                        progress_start=(index - 1) / total,
+                        progress_end=index / total,
+                        task_type="full_sync",
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 单博主异常记失败继续同步下一位
+                    creator_failed += 1
+                    await self.report_progress(
+                        (index - 1) / total,
+                        f"{name} 同步失败: {exc}",
+                    )
+                else:
+                    if isinstance(result, dict) and result.get("success") and not result.get("failed_count"):
+                        creator_success += 1
+                        new_video_count += len(result.get("new_files") or [])
+                    else:
+                        creator_failed += 1
+                        new_video_count += len(result.get("new_files") or []) if isinstance(result, dict) else 0
+                continue
+
             try:
                 dl_task = asyncio.create_task(
                     asyncio.to_thread(

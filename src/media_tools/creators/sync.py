@@ -278,6 +278,10 @@ class CreatorSyncWorker(BaseWorker):
         interval = plan["interval"]
         mode_label = plan["mode_label"]
 
+        from media_tools.core.config import get_download_engine
+
+        native_douyin = platform == "douyin" and get_download_engine() == "native"
+
         await self.report_progress(0.05, f"开始同步 {display_name} 的视频（{mode_label}）...", stage="fetching")
 
         skip_existing = plan["skip_existing"]
@@ -299,7 +303,8 @@ class CreatorSyncWorker(BaseWorker):
             logger.info(f"[创作者同步] 使用 yt-dlp 下载 YouTube 频道 {display_name} (channel_id={sec_user_id or uid})")
             new_files = await self._download_youtube(task_id, uid, sec_user_id, max_counts, skip_existing, last_result)
         else:
-            logger.info(f"[创作者同步] 使用 F2 下载抖音用户 {display_name} (sec_user_id={sec_user_id})")
+            engine_label = "native" if native_douyin else "F2"
+            logger.info(f"[创作者同步] 使用 {engine_label} 下载抖音用户 {display_name} (sec_user_id={sec_user_id})")
             new_files = await self._download_douyin(
                 task_id, uid, sec_user_id, max_counts, skip_existing, interval, last_result
             )
@@ -332,17 +337,42 @@ class CreatorSyncWorker(BaseWorker):
         # 刷新头像（仅更新 CDN URL，best-effort，失败不影响同步）
         await self._refresh_avatar(platform, uid, sec_user_id)
 
-        # 构建结果摘要
+        # 构建结果摘要（native 部分作品下载失败时计入 failed，避免误判为完全成功而推进水位）
         result_summary = self._build_result_summary(transcribe_stats, reconcile_total, reconcile_missing)
+        dl_failed = int(last_result.get("failed_count") or 0) if native_douyin else 0
+        if native_douyin and (transcribe_stats["total"] > 0 or reconcile_total > 0):
+            if dl_failed > 0 and int(result_summary.get("success") or 0) <= 0 and reconcile_missing == 0:
+                result_summary = {
+                    "success": int(result_summary.get("success") or 0) or len(new_files),
+                    "failed": int(result_summary.get("failed") or 0) + dl_failed,
+                    "skipped": 0,
+                    "total": int(result_summary.get("total") or 0) + dl_failed,
+                }
+            elif dl_failed > 0:
+                result_summary = {
+                    "success": int(result_summary.get("success") or 0),
+                    "failed": int(result_summary.get("failed") or 0) + dl_failed,
+                    "skipped": 0,
+                    "total": int(result_summary.get("total") or 0) + dl_failed,
+                }
+        elif native_douyin and dl_failed > 0:
+            result_summary = {
+                "success": len(new_files),
+                "failed": dl_failed,
+                "skipped": len(last_result.get("skipped_files") or []),
+                "total": len(new_files) + dl_failed,
+            }
         msg = self._build_message(
             display_name, total_downloaded, transcribe_stats, reconcile_total, reconcile_missing, mode
         )
+        if native_douyin and dl_failed > 0:
+            msg = f"{msg}，下载失败 {dl_failed} 个"
 
         # 三态决策（仅在下载与对账无缺失且无转写失败时推进增量水位 last_fetch_time）
         rs_success = int(result_summary.get("success") or 0)
         rs_failed = int(result_summary.get("failed") or 0)
-        if rs_failed == 0:
-            if last_result.get("success") is not False:
+        if rs_failed == 0 and dl_failed == 0:
+            if last_result.get("success") is not False and not last_result.get("fetch_error"):
                 with get_db_connection() as conn:
                     conn.execute(
                         "UPDATE creators SET last_fetch_time = CURRENT_TIMESTAMP WHERE uid = ?",
@@ -350,9 +380,11 @@ class CreatorSyncWorker(BaseWorker):
                     )
                     conn.commit()
             await self.finalize_success(msg, result_summary=result_summary, subtasks=all_subtasks or None)
-        elif rs_success > 0:
+        elif rs_success > 0 or len(new_files) > 0:
             error_msg = None
-            if transcribe_stats["failed_count"] > 0:
+            if dl_failed > 0:
+                error_msg = f"下载失败 {dl_failed} 个作品"
+            elif transcribe_stats["failed_count"] > 0:
                 error_msg = f"转写失败 {transcribe_stats['failed_count']} 个视频"
             elif reconcile_total > 0 and reconcile_missing > 0:
                 error_msg = f"下载对账缺失 {reconcile_missing} 条"
@@ -364,7 +396,9 @@ class CreatorSyncWorker(BaseWorker):
             )
         else:
             error_msg = None
-            if transcribe_stats["failed_count"] > 0:
+            if dl_failed > 0 or last_result.get("fetch_error"):
+                error_msg = str(last_result.get("fetch_error") or last_result.get("error") or f"下载失败 {dl_failed} 个作品")
+            elif transcribe_stats["failed_count"] > 0:
                 error_msg = f"转写失败 {transcribe_stats['failed_count']} 个视频"
             elif reconcile_total > 0 and reconcile_missing > 0:
                 error_msg = f"下载对账缺失 {reconcile_missing} 条"
@@ -542,7 +576,9 @@ class CreatorSyncWorker(BaseWorker):
         interval: str | None,
         last_result: dict[str, Any],
     ) -> list[str]:
+        from media_tools.core.config import get_download_engine
         from media_tools.platform.douyin import download_by_url
+        from media_tools.scheduler import ledger as task_ledger
 
         if sec_user_id.startswith("MS4w"):
             url = f"https://www.douyin.com/user/{sec_user_id}"
@@ -550,6 +586,32 @@ class CreatorSyncWorker(BaseWorker):
             url = f"https://www.douyin.com/user/{uid}"
 
         existing_source = "file" if self._mode == "full" else "file+db"
+
+        if get_download_engine() == "native":
+            from media_tools.download.native.service import native_download_user
+
+            try:
+                result = await native_download_user(
+                    url,
+                    max_counts=max_counts,
+                    skip_existing=skip_existing,
+                    interval=interval,
+                    existing_source=existing_source,
+                    task_id=task_id,
+                    progress_start=0.1,
+                    progress_end=0.68 if task_ledger.is_ledger_enabled() else 0.58,
+                    task_type=f"creator_sync_{self._mode}",
+                )
+            finally:
+                clear_download_progress(task_id)
+
+            if isinstance(result, dict):
+                last_result.update(result)
+            if not isinstance(result, dict):
+                raise RuntimeError(f"下载失败: {result}")
+            if result.get("fetch_error"):
+                raise RuntimeError(f"下载失败: {result['fetch_error']}")
+            return result.get("new_files") or []
 
         dl_task = asyncio.create_task(
             asyncio.to_thread(

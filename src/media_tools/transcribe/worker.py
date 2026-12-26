@@ -629,24 +629,39 @@ def _collect_existing_paths(rows: list[dict], downloads_path) -> list[str]:
 async def run_pipeline_for_user(
     url: str, max_counts: int, update_progress_fn, delete_after: bool = True, task_id: str | None = None
 ):
-    from media_tools.core.config import load_pipeline_config
+    from media_tools.core.config import get_download_engine, load_pipeline_config
     from media_tools.download.service import download_by_url as download_router
-    from media_tools.download.service import resolve_platform
+    from media_tools.download.service import download_by_url_async, resolve_platform
+    from media_tools.scheduler import ledger as task_ledger
     from media_tools.transcribe.service import create_orchestrator
 
-    await call_progress(
-        update_progress_fn,
-        0.1,
-        "正在下载视频...",
-        stage="download",
-        pipeline_progress={"download": {"done": 0, "total": max_counts or 0}},
-    )
+    native_douyin = resolve_platform(url) == "douyin" and get_download_engine() == "native"
+
+    if not native_douyin:
+        await call_progress(
+            update_progress_fn,
+            0.1,
+            "正在下载视频...",
+            stage="download",
+            pipeline_progress={"download": {"done": 0, "total": max_counts or 0}},
+        )
 
     # 1. Download - 使用 router（会自动选择 yt-dlp 或回退到 F2）
     platform = resolve_platform(url)
 
     try:
-        if platform == "bilibili":
+        if native_douyin:
+            dl_result = await download_by_url_async(
+                url,
+                max_counts=max_counts,
+                disable_auto_transcribe=True,
+                skip_existing=True,
+                task_id=task_id,
+                progress_start=0.05,
+                progress_end=0.68 if task_ledger.is_ledger_enabled() else 0.4,
+                task_type="pipeline",
+            )
+        elif platform == "bilibili":
             # B站使用 yt-dlp
             from media_tools.platform.bilibili import download_up_by_url as bilibili_download
 
@@ -761,8 +776,9 @@ async def run_pipeline_for_user(
 async def run_batch_pipeline(
     video_urls: list[str], update_progress_fn, delete_after: bool = True, task_id: str | None = None
 ):
-    from media_tools.core.config import load_pipeline_config
+    from media_tools.core.config import get_download_engine, load_pipeline_config
     from media_tools.download.service import download_by_url as download_router
+    from media_tools.download.service import download_by_url_async, resolve_platform
     from media_tools.transcribe.service import create_orchestrator
 
     total = len(video_urls)
@@ -773,13 +789,31 @@ async def run_batch_pipeline(
 
     # Download phase
     for i, url in enumerate(video_urls):
-        await call_progress(update_progress_fn, 0.4 * (i / total), f"正在下载 ({i + 1}/{total})", stage="download")
+        native_one = resolve_platform(url) == "douyin" and get_download_engine() == "native"
+        if not native_one:
+            await call_progress(
+                update_progress_fn, 0.4 * (i / total), f"正在下载 ({i + 1}/{total})", stage="download"
+            )
         try:
-            dl_result = await asyncio.wait_for(
+            if native_one:
+                dl_result = await download_by_url_async(
+                    url,
+                    max_counts=1,
+                    disable_auto_transcribe=True,
+                    skip_existing=True,
+                    task_id=task_id,
+                    progress_start=0.4 * (i / total),
+                    progress_end=0.4 * ((i + 1) / total),
+                    task_type="pipeline",
+                )
+            else:
+                dl_result = await asyncio.wait_for(
                 asyncio.to_thread(download_router, url, 1, True, True, task_id),
                 timeout=300,
             )
         except TimeoutError:
+            if native_one:
+                raise
             logger.error(f"批量下载超时: {url}")
             continue
         if hasattr(dl_result, "new_files") and dl_result.new_files:
@@ -828,9 +862,12 @@ async def run_batch_pipeline(
 
 async def run_download_only(video_urls: list[str], update_progress_fn, task_id: str | None = None):
     """仅下载视频，不转写"""
-    from media_tools.download.service import DownloadResult, resolve_platform
+    from media_tools.core.config import get_download_engine
+    from media_tools.douyin.core.config_mgr import get_config as _get_douyin_config
+    from media_tools.download.service import DownloadResult, download_by_url_async, resolve_platform
     from media_tools.download.service import download_by_url as download_router
     from media_tools.scheduler import ledger as task_ledger
+    from media_tools.store.db import resolve_safe_path
 
     total = len(video_urls)
     if total == 0:
@@ -846,37 +883,100 @@ async def run_download_only(video_urls: list[str], update_progress_fn, task_id: 
         return ledger_on and resolve_platform(url) != "douyin"
 
     for i, url in enumerate(video_urls):
-        cur_p = 0.68 * (i / total) if ledger_on else i / total
-        await call_progress(
-            update_progress_fn,
-            cur_p,
-            f"正在下载 ({i + 1}/{total})",
-            stage="download",
-            pipeline_progress={"download": {"done": i, "total": total}},
-        )
-        if ledger_on:
-            task_ledger.report_items_threadsafe(
-                task_id,
-                [],
-                msg=f"正在下载第 {i + 1} 个：{url}",
-                stage="downloading",
-                list_complete=False,
+        native_one = resolve_platform(url) == "douyin" and get_download_engine() == "native"
+        cur_p = (0.68 * (i / total)) if (ledger_on or native_one) else (i / total)
+        if not native_one:
+            await call_progress(
+                update_progress_fn,
+                cur_p,
+                f"正在下载 ({i + 1}/{total})",
+                stage="download",
+                pipeline_progress={"download": {"done": i, "total": total}},
             )
-        if _ledger_by_url(url):
-            task_ledger.report_url_result_threadsafe(
-                task_id, url, task_ledger.ITEM_RUNNING, title=url, msg=f"正在下载第 {i + 1} 个：{url}"
-            )
+            if ledger_on:
+                task_ledger.report_items_threadsafe(
+                    task_id,
+                    [],
+                    msg=f"正在下载第 {i + 1} 个：{url}",
+                    stage="downloading",
+                    list_complete=False,
+                )
+            if _ledger_by_url(url):
+                task_ledger.report_url_result_threadsafe(
+                    task_id, url, task_ledger.ITEM_RUNNING, title=url, msg=f"正在下载第 {i + 1} 个：{url}"
+                )
         try:
-            result = await asyncio.wait_for(
-                asyncio.to_thread(download_router, url, 1, True, True, task_id),
-                timeout=300,
-            )
-            if (
+            if native_one:
+                next_boundary = 0.68 * ((i + 1) / total) if ledger_on else (i + 1) / total
+                result = await download_by_url_async(
+                    url,
+                    max_counts=1,
+                    disable_auto_transcribe=True,
+                    skip_existing=True,
+                    task_id=task_id,
+                    progress_start=cur_p,
+                    progress_end=next_boundary,
+                    task_type="download",
+                )
+            else:
+                result = await asyncio.wait_for(
+                    asyncio.to_thread(download_router, url, 1, True, True, task_id),
+                    timeout=300,
+                )
+            ok = (
                 isinstance(result, DownloadResult)
                 and result.success
                 or isinstance(result, dict)
                 and result.get("success")
-            ):
+            )
+            if native_one:
+                raw_dict = (
+                    result.raw
+                    if isinstance(result, DownloadResult) and isinstance(result.raw, dict)
+                    else (result if isinstance(result, dict) else {})
+                )
+                raw_files = list(result.new_files or []) if isinstance(result, DownloadResult) else list(result.get("new_files") or [])
+                skipped_files = (
+                    list(result.skipped_files or [])
+                    if isinstance(result, DownloadResult)
+                    else list(result.get("skipped_files") or [])
+                )
+                item_failed = int(raw_dict.get("failed_count") or 0)
+                item_ok = len(raw_files) + len(skipped_files)
+                err_text = (
+                    (result.error if isinstance(result, DownloadResult) else str(result.get("error") or "")) or "下载失败"
+                )
+                def _append_skipped(path_or_id: str) -> None:
+                    text = str(path_or_id)
+                    entry: dict = {"title": Path(text).stem if "/" in text else text, "status": "skipped"}
+                    if "/" in text:
+                        entry["video_path"] = text
+                    subtasks.append(entry)
+
+                for fpath in raw_files:
+                    subtasks.append(
+                        {
+                            "title": Path(str(fpath)).stem,
+                            "status": "completed",
+                            "video_path": str(fpath),
+                        }
+                    )
+                for fpath in skipped_files:
+                    _append_skipped(str(fpath))
+                failed_files = raw_dict.get("failed_files") or []
+                for ferr in failed_files:
+                    aid, _, msg_part = str(ferr).partition(": ")
+                    subtasks.append({"title": aid, "status": "failed", "error": msg_part or err_text})
+                if len(failed_files) < item_failed:
+                    for extra in range(item_failed - len(failed_files)):
+                        subtasks.append({"title": f"{url}#{extra + 1}", "status": "failed", "error": err_text})
+                if item_ok == 0 and item_failed == 0:
+                    failed_count += 1
+                    subtasks.append({"title": url, "status": "failed", "error": err_text})
+                else:
+                    success_count += item_ok
+                    failed_count += item_failed
+            elif ok:
                 success_count += 1
                 subtasks.append({"title": url, "status": "completed"})
                 if _ledger_by_url(url):
@@ -931,7 +1031,7 @@ async def run_download_only(video_urls: list[str], update_progress_fn, task_id: 
             if _ledger_by_url(url):
                 task_ledger.report_url_result_threadsafe(task_id, url, task_ledger.ITEM_FAILED, error=str(exc))
 
-    if ledger_on:
+    if ledger_on and not any(resolve_platform(u) == "douyin" and get_download_engine() == "native" for u in video_urls):
         task_ledger.report_items_threadsafe(task_id, [], list_complete=True, stage="auditing")
 
     return {

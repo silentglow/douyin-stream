@@ -1232,6 +1232,33 @@ def download_by_url_sync(
     task_id: str | None = None,
 ):
     """同步包装器：通过 URL 下载单个博主的视频"""
+    from media_tools.core.config import get_download_engine
+
+    if get_download_engine() == "native":
+        import concurrent.futures
+
+        from media_tools.download.native.bridge import run_native_on_main_loop
+        from media_tools.download.native.service import native_download_by_url
+
+        try:
+            return run_native_on_main_loop(
+                native_download_by_url(
+                    url,
+                    max_counts=max_counts,
+                    skip_existing=skip_existing,
+                    interval=interval,
+                    existing_source=existing_source,
+                    task_id=task_id,
+                    progress_end=0.68,
+                ),
+                timeout=None,
+            )
+        except (asyncio.CancelledError, concurrent.futures.CancelledError):
+            raise asyncio.CancelledError from None
+        except Exception as e:  # noqa: BLE001 - 同步入口对外契约统一返回结果字典
+            logger.info(error(f"下载出错: {e}"))
+            return {"success": False, "new_files": [], "error": str(e)}
+
     try:
         # 检查是否已有运行中的事件循环
         try:
@@ -1290,6 +1317,18 @@ def download_by_url(
     Returns:
         dict: 包含 success, uid, nickname, new_files 的字典，或 False
     """
+    from media_tools.core.config import get_download_engine
+
+    if get_download_engine() == "native":
+        return download_by_url_sync(
+            url,
+            max_counts,
+            skip_existing=skip_existing,
+            interval=interval,
+            existing_source=existing_source,
+            task_id=task_id,
+        )
+
     print_header("下载博主视频")
     logger.info(info(f"博主 URL: {url}"))
     if max_counts:
@@ -1320,6 +1359,14 @@ def download_by_url(
 
 async def download_aweme_by_url(url: str, task_id: str | None = None):
     """按单个视频 URL 精确下载一个视频"""
+    from media_tools.core.config import get_download_engine
+
+    if get_download_engine() == "native":
+        from media_tools.download.native.service import native_download_aweme
+
+        # 与 legacy download_aweme_by_url 一致：单作品精确下载/补齐不跳过本地已有文件
+        return await native_download_aweme(url, task_id=task_id, skip_existing=False, progress_end=0.68)
+
     from f2.apps.douyin.db import AsyncUserDB
     from f2.apps.douyin.handler import DouyinHandler
     from f2.apps.douyin.utils import AwemeIdFetcher
@@ -1582,8 +1629,25 @@ def download_by_uid(
 
     user = get_user(uid)
     if not user:
-        logger.info(error(f"用户 {uid} 不在关注列表中"))
-        return False
+        from media_tools.core.config import get_download_engine
+
+        if get_download_engine() == "native":
+            from media_tools.store.db import get_db_connection
+
+            with get_db_connection() as conn:
+                row = conn.execute(
+                    "SELECT uid, sec_user_id, nickname FROM creators WHERE uid = ? OR sec_user_id = ? LIMIT 1",
+                    (str(uid), str(uid)),
+                ).fetchone()
+            if row:
+                user = {
+                    "uid": row["uid"] if isinstance(row, sqlite3.Row) else row[0],
+                    "sec_user_id": row["sec_user_id"] if isinstance(row, sqlite3.Row) else row[1],
+                    "nickname": row["nickname"] if isinstance(row, sqlite3.Row) else row[2],
+                }
+        if not user:
+            logger.info(error(f"用户 {uid} 不在关注列表中"))
+            return False
 
     # 构建 URL
     sec_user_id = user.get("sec_user_id", "")
