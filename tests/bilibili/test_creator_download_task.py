@@ -2,10 +2,8 @@ from __future__ import annotations
 
 import sqlite3
 import unittest
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import mock
 from unittest.mock import AsyncMock, patch
 
 
@@ -81,11 +79,10 @@ class BilibiliCreatorDownloadTaskTests(unittest.IsolatedAsyncioTestCase):
         )
         conn.commit()
 
-        SimpleNamespace(is_auto_transcribe=lambda: True, is_auto_delete_video=lambda: True)
         from media_tools.transcribe.models import BatchReport
 
         report = BatchReport(total=1, success=1, failed=0)
-        report.results.append({"video_path": str(tmp_video), "success": True, "error": None, "error_type": "none"})
+        report.results.append({"video_path": str(tmp_video), "success": True, "transcript_path": str(transcripts_root / "bili_test.md")})
         orchestrator = SimpleNamespace(transcribe_batch=AsyncMock(return_value=report))
 
         target_conn = conn
@@ -107,17 +104,13 @@ class BilibiliCreatorDownloadTaskTests(unittest.IsolatedAsyncioTestCase):
                     target_conn.rollback()
                 return False
 
-        @contextmanager
-        def _open_test_db(*_a, **_kw):
-            yield target_conn
-
         non_closing = _NonClosingConn()
         with (
             patch("media_tools.creators.sync.get_db_connection", return_value=conn),
             patch("media_tools.core.config.get_db_connection", return_value=conn),
             patch("media_tools.scheduler.ops.get_db_connection", return_value=conn),
             patch("media_tools.assets.service.get_db_connection", return_value=non_closing),
-            patch("media_tools.assets.service.open_db_connection", side_effect=_open_test_db),
+            patch("media_tools.assets.service.open_db_connection", return_value=non_closing),
             patch("media_tools.core.config.get_download_path", return_value=tmp_root),
             patch("media_tools.common.paths.get_transcripts_path", return_value=transcripts_root),
             patch(
@@ -142,20 +135,20 @@ class BilibiliCreatorDownloadTaskTests(unittest.IsolatedAsyncioTestCase):
         orchestrator.transcribe_batch.assert_awaited_once()
         self.assertFalse(tmp_video.exists())
 
-        # 第二段：mark_archived 返回 0（未命中记录）时源视频必须保留
+        # 第二段：archive_completed_transcript 返回 0（未命中记录）时源视频必须保留
         tmp_video2 = tmp_root / "223456789012345678.mp4"
         tmp_video2.write_bytes(b"ok")
         conn.execute("DELETE FROM media_assets")
         conn.commit()
         report2 = BatchReport(total=1, success=1, failed=0)
-        report2.results.append({"video_path": str(tmp_video2), "success": True, "error": None, "error_type": "none"})
+        report2.results.append({"video_path": str(tmp_video2), "success": True, "transcript_path": str(transcripts_root / "bili_test.md")})
         orch2 = SimpleNamespace(transcribe_batch=AsyncMock(return_value=report2))
         with (
             patch("media_tools.creators.sync.get_db_connection", return_value=conn),
             patch("media_tools.core.config.get_db_connection", return_value=conn),
             patch("media_tools.scheduler.ops.get_db_connection", return_value=conn),
             patch("media_tools.assets.service.get_db_connection", return_value=non_closing),
-            patch("media_tools.assets.service.open_db_connection", side_effect=_open_test_db),
+            patch("media_tools.assets.service.open_db_connection", return_value=non_closing),
             patch("media_tools.creators.sync.update_task_progress", new=AsyncMock()),
             patch("media_tools.scheduler.base._task_heartbeat", new=AsyncMock()),
             patch(
@@ -164,7 +157,7 @@ class BilibiliCreatorDownloadTaskTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch("media_tools.transcribe.service.create_orchestrator", return_value=orch2),
             patch(
-                "media_tools.assets.service.MediaAssetService.mark_archived",
+                "media_tools.assets.service.MediaAssetService.archive_completed_transcript",
                 return_value=0,
             ),
             patch("media_tools.core.config.is_auto_pipeline_enabled", return_value=False),

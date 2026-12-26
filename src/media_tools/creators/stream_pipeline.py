@@ -193,11 +193,11 @@ def _load_debt_ids(uid: str) -> list[str]:
         if aid and aid not in seen:
             seen.add(aid)
             out.append(aid)
-    return out[:_MAX_DEBT_FETCH]
+    return out
 
 
 def _save_debt_ids(uid: str, debt_ids: list[str]) -> None:
-    deduped = list(dict.fromkeys(a for a in debt_ids if a))[:_MAX_DEBT_FETCH]
+    deduped = list(dict.fromkeys(aid for aid in debt_ids if aid))
     set_runtime_setting(f"sync_debt:{uid}", json.dumps(deduped, ensure_ascii=False))
 
 
@@ -273,7 +273,7 @@ def _resolve_transcript_file(asset_row: dict[str, Any] | None) -> Path | None:
             candidates.append(resolved)
         candidates.append(Path(load_pipeline_config().output_dir) / tp)
     for cand in candidates:
-        if cand.is_file():
+        if cand.is_file() and cand.stat().st_size:
             return cand.resolve()
     return None
 
@@ -591,7 +591,6 @@ async def _run_pipeline_workers(
         cur_cursor = end_ms if end_ms > 0 else 0
         seen_cursors: set[int] = {cur_cursor}
         seen_ids: set[str] = set()
-        seen_raw_ids: set[str] = set()
         pages = 0
 
         while True:
@@ -631,19 +630,14 @@ async def _run_pipeline_workers(
             aweme_list = [a for a in raw_list if isinstance(a, dict)] if isinstance(raw_list, list) else []
             has_more = bool(_to_int(data.get("has_more"), 0))
 
-            reached_before_start = False
             page_accepted: list[NativeAweme] = []
             for a in aweme_list:
                 create_time_sec = _to_int(a.get("create_time"), 0)
                 create_ms = create_time_sec * 1000
                 if start_ms > 0 and create_time_sec > 0 and create_ms < start_ms:
-                    reached_before_start = True
-                    break
+                    continue
                 if end_ms > 0 and create_time_sec > 0 and create_ms > end_ms:
                     continue
-                raw_aid = str(a.get("aweme_id") or "").strip()
-                if raw_aid and raw_aid not in seen_raw_ids:
-                    seen_raw_ids.add(raw_aid)
                 if not is_supported_public_video(a):
                     continue
                 aid = str(a.get("aweme_id") or "").strip()
@@ -665,15 +659,15 @@ async def _run_pipeline_workers(
                 st.hit_max = True
                 st.list_complete = False
                 break
-            if reached_before_start or not has_more:
+            if not has_more:
                 st.list_complete = True
                 break
             if not aweme_list:
-                st.list_complete = False
+                st.fetch_error_text = "作品列表仍有下一页，但本页为空"
                 break
             next_cursor = _to_int(data.get("max_cursor"), 0)
             if next_cursor <= 0 or next_cursor in seen_cursors:
-                st.list_complete = False
+                st.fetch_error_text = "作品列表分页游标无效或重复"
                 break
             if start_ms > 0 and next_cursor < start_ms:
                 st.list_complete = True
@@ -682,9 +676,11 @@ async def _run_pipeline_workers(
             cur_cursor = next_cursor
 
         # 欠账 / 缺失补拉：只针对不在本轮列表目标集合中的欠账 ID，绝不扫历史 video_metadata 当 missing_items
-        pending_debt = [aid for aid in debt_candidates if aid not in st.discovered_set][:_MAX_DEBT_FETCH]
+        pending_debt = [aid for aid in debt_candidates if aid not in st.discovered_set]
+        st.unfetched_debt.extend(pending_debt[_MAX_DEBT_FETCH:])
         debt_batch: list[NativeAweme] = []
-        for aid in pending_debt:
+        detail_failures: list[dict[str, Any]] = []
+        for aid in pending_debt[:_MAX_DEBT_FETCH]:
             st.check_stop()
             try:
                 detail = await _with_cookie_retry(
@@ -693,24 +689,32 @@ async def _run_pipeline_workers(
                 )
             except AllDouyinCookiesUnavailableError:
                 raise
-            except Exception:  # noqa: BLE001 - 单个欠账拉不到详情仅记入未取回欠账
-                if aid not in st.unfetched_debt:
-                    st.unfetched_debt.append(aid)
-                continue
-            if not detail or not isinstance(detail, dict) or not is_supported_public_video(detail):
-                # 作品已删除/不可见：不再作为欠账无限重试
-                continue
-            aw = normalize_aweme(detail)
-            st.max_create_time = max(st.max_create_time, int(aw.create_time or 0))
-            if aid not in st.discovered_set:
-                st.discovered_set.add(aid)
-                st.discovered_order.append(aid)
-            debt_batch.append(aw)
+            except Exception as exc:
+                error = f"补拉作品详情失败：{str(exc) or type(exc).__name__}"
+            else:
+                if detail is None:
+                    continue
+                if not isinstance(detail, dict) or str(detail.get("aweme_id") or "").strip() != aid:
+                    error = "补拉作品详情返回的作品 ID 不匹配"
+                elif not is_supported_public_video(detail):
+                    continue
+                else:
+                    error = ""
+                    debt_batch.append(normalize_aweme(detail))
+            st.discovered_set.add(aid)
+            st.discovered_order.append(aid)
+            if error:
+                _set_live_file(st, aid, title=aid, status="failed", stage=error[:60])
+                detail_failures.append({
+                    "aweme_id": aid, "status": "failed", "stage": "failed", "attempts_delta": 1,
+                    "error_type": "detail_error", "error_msg": error[:500],
+                })
         await _enqueue_batch(debt_batch)
 
         st.list_complete = bool(st.list_complete and not st.fetch_error_text)
         await _write_state(
             st,
+            entries=detail_failures,
             msg=f"列表获取完成，共 {len(st.discovered_set)} 个目标作品" + ("" if st.list_complete else "（列表未完整拉取）"),
             stage="downloading",
             extra_payload={"_list_complete": st.list_complete},
@@ -965,6 +969,29 @@ async def _run_pipeline_workers(
                     }],
                 )
 
+    async def _finish_transcript(aid: str, title: str, video: Path, transcript: Path) -> None:
+        entry = {"aweme_id": aid, "title": title, "status": "completed", "stage": "transcribing"}
+        message = "转写完成"
+        if st.auto_delete:
+            failure = await asyncio.to_thread(
+                MediaAssetService.archive_and_delete, video, transcript, asset_id=aid
+            )
+            if failure:
+                error_type, message = failure
+                entry.update(
+                    status="failed", stage="failed", error_type=error_type, error_msg=message, local_path=str(video)
+                )
+            else:
+                entry.update(clear_error=True, reset_local_path=True)
+                message = "已转写归档"
+        else:
+            await asyncio.to_thread(
+                AssetUpdateService.mark_transcribe_completed, video, transcript, get_transcripts_path()
+            )
+            entry.update(clear_error=True, local_path=str(video))
+        _set_live_file(st, aid, title=title, status=entry["status"], stage=message)
+        await _write_state(st, entries=[entry], msg=f"{title[:20]} {message}")
+
     async def transcribe_consumer() -> None:
         while True:
             item = await transcribe_q.get()
@@ -980,52 +1007,7 @@ async def _run_pipeline_workers(
             assets = await asyncio.to_thread(_load_assets_map, [aid])
             existing_tp = _resolve_transcript_file(assets.get(aid))
             if existing_tp is not None:
-                if st.auto_delete:
-                    archived_n = await asyncio.to_thread(
-                        MediaAssetService.archive_completed_transcript,
-                        vp,
-                        asset_id=aid,
-                        transcript_path=existing_tp,
-                    )
-                    if archived_n >= 1:
-                        try:
-                            vp.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        _set_live_file(st, aid, title=title, status="completed", stage="已转写归档")
-                        await _write_state(
-                            st,
-                            entries=[{
-                                "aweme_id": aid,
-                                "title": title,
-                                "status": "completed",
-                                "stage": "transcribing",
-                                "clear_error": True,
-                                "reset_local_path": True,
-                            }],
-                            msg=f"{title[:20]} 已有文稿，已归档",
-                        )
-                        continue
-                else:
-                    await asyncio.to_thread(
-                        AssetUpdateService.mark_transcribe_completed,
-                        vp,
-                        existing_tp,
-                        get_transcripts_path(),
-                    )
-                _set_live_file(st, aid, title=title, status="completed", stage="已转写")
-                await _write_state(
-                    st,
-                    entries=[{
-                        "aweme_id": aid,
-                        "title": title,
-                        "status": "completed",
-                        "stage": "transcribing",
-                        "local_path": str(vp),
-                        "clear_error": True,
-                    }],
-                    msg=f"{title[:20]} 已有文稿",
-                )
+                await _finish_transcript(aid, title, vp, existing_tp)
                 continue
 
             _set_live_file(st, aid, title=title, status="running", stage="转写中")
@@ -1071,67 +1053,8 @@ async def _run_pipeline_workers(
             st.check_stop()
             tp_raw = getattr(res, "transcript_path", None)
             tp_path = Path(tp_raw).resolve() if tp_raw else None
-            if getattr(res, "success", False) and tp_path is not None and tp_path.is_file():
-                if st.auto_delete:
-                    archived_n = await asyncio.to_thread(
-                        MediaAssetService.archive_completed_transcript,
-                        vp,
-                        asset_id=aid,
-                        transcript_path=tp_path,
-                    )
-                    if archived_n >= 1:
-                        try:
-                            vp.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        _set_live_file(st, aid, title=title, status="completed", stage="已转写归档")
-                        await _write_state(
-                            st,
-                            entries=[{
-                                "aweme_id": aid,
-                                "title": title,
-                                "status": "completed",
-                                "stage": "transcribing",
-                                "clear_error": True,
-                                "reset_local_path": True,
-                            }],
-                            msg=f"{title[:20]} 转写完成并已归档",
-                        )
-                    else:
-                        err_msg = "转写完成但归档记录失败，已保留源视频"
-                        _set_live_file(st, aid, title=title, status="failed", stage=err_msg)
-                        await _write_state(
-                            st,
-                            entries=[{
-                                "aweme_id": aid,
-                                "title": title,
-                                "status": "failed",
-                                "stage": "failed",
-                                "error_type": "archive_error",
-                                "error_msg": err_msg,
-                                "local_path": str(vp),
-                            }],
-                        )
-                else:
-                    await asyncio.to_thread(
-                        AssetUpdateService.mark_transcribe_completed,
-                        vp,
-                        tp_path,
-                        get_transcripts_path(),
-                    )
-                    _set_live_file(st, aid, title=title, status="completed", stage="转写完成")
-                    await _write_state(
-                        st,
-                        entries=[{
-                            "aweme_id": aid,
-                            "title": title,
-                            "status": "completed",
-                            "stage": "transcribing",
-                            "local_path": str(vp),
-                            "clear_error": True,
-                        }],
-                        msg=f"{title[:20]} 转写完成",
-                    )
+            if getattr(res, "success", False) and tp_path and tp_path.is_file() and tp_path.stat().st_size:
+                await _finish_transcript(aid, title, vp, tp_path)
             else:
                 err_type_obj = getattr(res, "error_type", None)
                 err_type = getattr(err_type_obj, "value", str(err_type_obj or "transcribe_error"))
@@ -1271,7 +1194,7 @@ async def run_creator_stream_sync(
         assets_for_debt = await asyncio.to_thread(_load_assets_map, debt_ids)
         debt_ids = [aid for aid in debt_ids if not _is_archived_healthy(assets_for_debt.get(aid))]
     debt_candidates = list(debt_ids)
-    if norm_mode == "missing":
+    if norm_mode == "missing" and len(debt_candidates) < _MAX_DEBT_FETCH:
         for aid in await asyncio.to_thread(_load_missing_asset_ids, uid):
             if aid not in debt_candidates:
                 debt_candidates.append(aid)
@@ -1348,11 +1271,7 @@ async def run_creator_stream_sync(
         for it in settled_items
         if it.get("status") == "failed"
     ]
-    failed_aids = {str(it["aweme_id"]) for it in settled_items if it.get("status") == "failed"}
-    failed_debt_ids = list(dict.fromkeys(
-        [str(it["aweme_id"]) for it in settled_items if it.get("status") == "failed"]
-        + [d for d in st.unfetched_debt if d not in failed_aids]
-    ))
+    failed_debt_ids = list(dict.fromkeys(st.unfetched_debt + [item["aweme_id"] for item in missing_items]))
 
     subtasks: list[dict[str, Any]] = []
     for it in settled_items[:100]:
@@ -1371,7 +1290,7 @@ async def run_creator_stream_sync(
     _save_debt_ids(uid, failed_debt_ids)
 
     if st.list_complete and batch_size is None:
-        wm_ts = min(st.max_create_time or st.run_start_ts, st.run_start_ts)
+        wm_ts = min(st.max_create_time, st.run_start_ts)
         if wm_ts > 0:
             await asyncio.to_thread(
                 _update_last_fetch_time_if_newer, uid, datetime.fromtimestamp(wm_ts, tz=UTC)
@@ -1383,15 +1302,16 @@ async def run_creator_stream_sync(
         msg="正在汇总同步结果...",
         stage="auditing",
         extra_payload={
-            "_list_complete": True,
+            "_list_complete": st.list_complete,
             "missing_items": missing_items,
             "debt_aweme_ids": failed_debt_ids,
         },
     )
 
-    if st.fetch_error_text and s + sk == 0:
-        await worker.finalize_failure(
-            f"获取作品列表失败：{st.fetch_error_text[:60]}",
+    if st.fetch_error_text:
+        finalize = worker.finalize_partial if s + sk else worker.finalize_failure
+        await finalize(
+            f"作品列表获取不完整，已处理 {s + sk} 个：{st.fetch_error_text[:60]}",
             error_msg=st.fetch_error_text,
             result_summary=result_summary,
             subtasks=subtasks,

@@ -19,7 +19,7 @@ class TranscribeRunService:
     """
 
     @staticmethod
-    def check_saved(asset_id: str) -> tuple[Path, str] | None:
+    def check_saved(asset_id: str, video_path: Path) -> tuple[Path, str] | None:
         """检查 asset 是否已有成功且非空的缓存转写文件。
 
         Returns:
@@ -29,17 +29,14 @@ class TranscribeRunService:
             return None
         try:
             saved_run = TranscribeRunRepository.find_saved_for_asset(asset_id)
-            if not saved_run:
+            if not saved_run or Path(saved_run["video_path"]).resolve() != video_path.resolve():
                 return None
             saved_path = Path(saved_run.get("transcript_path", ""))
             account_id = str(saved_run.get("account_id", ""))
-            if saved_path.exists() and saved_path.stat().st_size > 0:
-                logger.info(f"命中缓存转写 (run_id={saved_run.get('run_id')}, size={saved_path.stat().st_size})")
+            if saved_path.is_file() and saved_path.stat().st_size > 0 and not saved_path.samefile(video_path):
+                logger.info("命中缓存转写 (run_id=%s)", saved_run.get("run_id"))
                 return saved_path, account_id
-            if saved_path.exists() and saved_path.stat().st_size == 0:
-                logger.warning("缓存的转录文件为空，重新转录")
-            else:
-                logger.warning("缓存的转录文件已丢失，重新转录")
+            logger.warning("缓存的转录文件无效，重新转录")
         except (OSError, ValueError) as exc:
             logger.warning(f"find_saved_for_asset 失败 (asset={asset_id}): {exc}")
         return None
@@ -65,7 +62,7 @@ class TranscribeRunService:
         except (OSError, ValueError) as exc:
             logger.warning(f"transcribe_runs.find_resumable 失败 (asset={asset_id}): {exc}")
 
-        if resumable_run:
+        if resumable_run and Path(resumable_run["video_path"]).resolve() == Path(video_path).resolve():
             run_id = resumable_run["run_id"]
             logger.info(
                 f"发现可续传 run: asset={asset_id} account={account_id} "

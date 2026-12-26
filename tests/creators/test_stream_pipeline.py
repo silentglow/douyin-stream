@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -863,6 +864,99 @@ async def test_pause_cancellation_cleans_part_files(sp_env):
     assert list(sp_env.dl_dir.rglob("*.part")) == []
 
 
+async def _run_pages(env, task_id, pages, detail=None):
+    _seed_task(env, task_id, mode="incremental")
+    worker = CreatorSyncWorker()
+    worker._task_id = task_id
+    gateway = SimpleNamespace(
+        fetch_user_post_page=AsyncMock(side_effect=pages), fetch_aweme_detail=AsyncMock(side_effect=detail),
+    )
+    pool = SimpleNamespace(start=AsyncMock(), headers={}, gateway=gateway)
+    await run_creator_stream_sync(
+        worker, task_id, uid=UID, mode="incremental", cookie_pool=pool, retry_delays=[],
+        orchestrator_factory=lambda: _FakeOrch(env.tr_dir, delay=0),
+    )
+    return gateway
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken_page", [False, True])
+async def test_old_pinned_post_does_not_hide_newer_videos_or_advance_incomplete_sync(sp_env, broken_page):
+    previous = datetime.now(UTC) - timedelta(days=7)
+    with sqlite3.connect(sp_env.db_file) as conn:
+        conn.execute("UPDATE creators SET last_fetch_time=? WHERE uid=?", (previous.isoformat(), UID))
+    recent = int(previous.timestamp()) + 3 * 86400
+    old = _raw_aweme(_aid(1), recent - 30 * 86400, port=sp_env.port)
+    first = _raw_aweme(_aid(2), recent, port=sp_env.port)
+    second = _raw_aweme(_aid(3), recent - 3600, port=sp_env.port)
+    pages = [
+        {"aweme_list": [old, first], "has_more": 1, "max_cursor": recent * 1000},
+        RuntimeError("第二页中断") if broken_page else {"aweme_list": [second], "has_more": 0},
+    ]
+    task_id = "task-old-pin"
+    gateway = await _run_pages(sp_env, task_id, pages)
+    assert gateway.fetch_user_post_page.await_count == 2
+    row = _get_row(sp_env.db_file, task_id)
+    assert row["status"] == ("PARTIAL_FAILED" if broken_page else "COMPLETED")
+    assert json.loads(row["payload"])["_list_complete"] is not broken_page
+    items = task_ledger.load_items_map_sync([task_id])[task_id]
+    assert {item["aweme_id"] for item in items} == ({_aid(2)} if broken_page else {_aid(2), _aid(3)})
+    with sqlite3.connect(sp_env.db_file) as conn:
+        watermark = conn.execute("SELECT last_fetch_time FROM creators WHERE uid=?", (UID,)).fetchone()[0]
+    if broken_page:
+        assert watermark == previous.isoformat()
+        assert "第二页中断" in row["error_msg"]
+    else:
+        assert watermark != previous.isoformat()
+
+
+@pytest.mark.asyncio
+async def test_debt_batch_limit_preserves_all_failures_and_rotates_retries(sp_env):
+    ids = [_aid(index) for index in range(51)]
+    timestamp = int(time.time()) - 86400
+    posts = [{**_raw_aweme(aid, timestamp), "video": {}} for aid in ids]
+    await _run_pages(sp_env, "debt-initial", [{"aweme_list": posts, "has_more": 0}])
+    key = f"sync_debt:{UID}"
+    initial = json.loads(core_config.get_runtime_setting(key))
+    assert set(initial) == set(ids)
+
+    async def fail_detail(aid, **kwargs):
+        return {**_raw_aweme(aid, timestamp + 3600), "video": {}}
+
+    gateway = await _run_pages(sp_env, "debt-retry", [{"aweme_list": [], "has_more": 0}], fail_detail)
+    assert gateway.fetch_aweme_detail.await_count == 50
+    remaining = json.loads(core_config.get_runtime_setting(key))
+    assert remaining[0] == initial[-1]
+    assert set(remaining) == set(ids)
+    with sqlite3.connect(sp_env.db_file) as conn:
+        watermark = conn.execute("SELECT last_fetch_time FROM creators WHERE uid=?", (UID,)).fetchone()[0]
+    assert int(datetime.fromisoformat(watermark).replace(tzinfo=UTC).timestamp()) == timestamp
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail_error", ["exception", "wrong_id"])
+async def test_debt_detail_failure_is_reported_and_retained(sp_env, detail_error):
+    debt_id = _aid(1)
+    key = f"sync_debt:{UID}"
+    core_config.set_runtime_setting(key, json.dumps([debt_id]))
+
+    async def fail_detail(aid, **kwargs):
+        if detail_error == "exception":
+            raise RuntimeError("详情服务异常")
+        return _raw_aweme(_aid(2), int(time.time()), port=sp_env.port)
+
+    task_id = "debt-detail-failed"
+    await _run_pages(sp_env, task_id, [{"aweme_list": [], "has_more": 0}], fail_detail)
+    row = _get_row(sp_env.db_file, task_id)
+    assert row["status"] == "PARTIAL_FAILED"
+    payload = json.loads(row["payload"])
+    assert payload["_list_complete"] is True
+    assert [item["aweme_id"] for item in payload["missing_items"]] == [debt_id]
+    assert payload["missing_items"][0]["error_type"] == "detail_error"
+    assert json.loads(core_config.get_runtime_setting(key)) == [debt_id]
+    assert not list(sp_env.dl_dir.rglob("*.mp4"))
+
+
 @pytest.mark.asyncio
 async def test_archive_failure_keeps_source_mp4_and_marks_archive_error(sp_env, monkeypatch):
     aids = _fill_awemes(sp_env.state, sp_env.port, 3)
@@ -898,7 +992,21 @@ async def test_archive_failure_keeps_source_mp4_and_marks_archive_error(sp_env, 
 
 
 @pytest.mark.asyncio
-async def test_existing_local_mp4_with_existing_transcript_archives_without_retranscribe(sp_env):
+@pytest.mark.parametrize("failure", [None, "archive_error", "cleanup_error"])
+async def test_existing_local_mp4_with_existing_transcript_archives_without_retranscribe(sp_env, monkeypatch, failure):
+    from media_tools.assets.service import MediaAssetService
+
+    if failure == "archive_error":
+        monkeypatch.setattr(MediaAssetService, "archive_completed_transcript", lambda *args, **kwargs: 0)
+    if failure == "cleanup_error":
+        original_unlink = Path.unlink
+
+        def refuse_video_delete(path, **kwargs):
+            if path.suffix == ".mp4":
+                raise PermissionError("无法删除源文件")
+            return original_unlink(path, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", refuse_video_delete)
     aids = _fill_awemes(sp_env.state, sp_env.port, 2)
     folder = sp_env.dl_dir / NICK
     folder.mkdir(parents=True, exist_ok=True)
@@ -935,6 +1043,14 @@ async def test_existing_local_mp4_with_existing_transcript_archives_without_retr
         await pool.aclose()
 
     row = _get_row(sp_env.db_file, tid)
-    assert row["status"] == "COMPLETED"
-    assert list(sp_env.dl_dir.rglob("*.mp4")) == []
-    assert sp_env.state.media_counts == {}  # 未重新下载 CDN
+    assert sp_env.state.media_counts == {}
+    if failure:
+        assert row["status"] == "PARTIAL_FAILED"
+        items = task_ledger.load_items_map_sync([tid])[tid]
+        assert all(item["error_type"] == failure and Path(item["local_path"]).is_file() for item in items)
+        assert set(json.loads(core_config.get_runtime_setting(f"sync_debt:{UID}"))) == set(aids)
+        with sqlite3.connect(sp_env.db_file) as conn:
+            assert conn.execute("SELECT count(*) FROM media_assets WHERE video_status='downloaded'").fetchone()[0] == 2
+    else:
+        assert row["status"] == "COMPLETED"
+        assert list(sp_env.dl_dir.rglob("*.mp4")) == []

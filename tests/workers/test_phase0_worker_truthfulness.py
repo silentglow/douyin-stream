@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 
-def _make_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:", check_same_thread=False)
+def _make_db(path: str = ":memory:") -> sqlite3.Connection:
+    conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.executescript(
         """
@@ -35,6 +35,8 @@ def _make_db() -> sqlite3.Connection:
           video_path TEXT,
           video_status TEXT,
           transcript_status TEXT,
+          transcript_path TEXT,
+          transcript_last_error TEXT,
           folder_path TEXT,
           create_time TEXT,
           update_time TEXT
@@ -60,7 +62,8 @@ def _make_db() -> sqlite3.Connection:
 def _wire_db(monkeypatch, conn: sqlite3.Connection) -> None:
     @contextlib.contextmanager
     def _cm():
-        yield conn
+        with conn:
+            yield conn
 
     for mod in (
         "media_tools.scheduler.ops",
@@ -203,8 +206,13 @@ def _setup_creator_transcribe(monkeypatch, tmp_path: Path, video_status: str | N
     video.write_bytes(b"video-data")
     wav = downloads / "alice" / "a.wav"
     wav.write_bytes(b"audio-data")
-
-    conn = _make_db()
+    transcripts.mkdir()
+    transcript = transcripts / "a.md"
+    transcript.write_text("正文", encoding="utf-8")
+    db_file = str(tmp_path / "creator.db")
+    monkeypatch.setattr("media_tools.store.db._db_path", db_file)
+    monkeypatch.setattr("media_tools.common.paths.get_transcripts_path", lambda: transcripts)
+    conn = _make_db(db_file)
     if video_status is not None:
         conn.execute(
             "INSERT INTO media_assets(asset_id, creator_uid, source_url, title, video_path, video_status, transcript_status, folder_path) "
@@ -227,6 +235,7 @@ def _setup_creator_transcribe(monkeypatch, tmp_path: Path, video_status: str | N
             "failed_count": 0,
             "total": 1,
             "success_paths": [str(video)],
+            "transcript_files": {str(video): str(transcript)},
             "failed_paths": [],
             "subtasks": [],
         }
@@ -265,11 +274,13 @@ async def test_creator_transcribe_archives_db_before_deleting_source(monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("video_status", ["missing", None])
+@pytest.mark.parametrize("video_status", ["missing", None, "downloaded"])
 async def test_creator_transcribe_keeps_source_when_archive_cannot_be_confirmed(
     monkeypatch, tmp_path: Path, video_status
 ) -> None:
     conn, video = _setup_creator_transcribe(monkeypatch, tmp_path, video_status)
+    if video_status == "downloaded":
+        (tmp_path / "transcripts" / "a.md").unlink()
     from media_tools.workers.creator_transcribe_worker import CreatorTranscribeWorker
 
     await CreatorTranscribeWorker().execute("ct1", uid="u1", delete_after=True)

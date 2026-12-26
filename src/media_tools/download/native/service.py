@@ -77,6 +77,7 @@ class _DownloadContext:
     read_timeout: float = 30.0
     connect_timeout: float = 10.0
     ledger_on: bool = False
+    list_complete: bool = True
     last_progress: float = 0.0
     last_report_ts: float = 0.0
     file_rows: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -222,7 +223,7 @@ async def _report_progress(
     *,
     ledger_stage: str = "downloading",
     ledger_entries: list[dict[str, Any]] | None = None,
-    list_complete: bool | None = True,
+    list_complete: bool | None = None,
     force: bool = False,
 ) -> None:
     """统一进度上报：先检查取消，再按节流规则写账本/广播。
@@ -265,7 +266,7 @@ async def _report_progress(
             progress=value,
             msg=msg,
             stage=ledger_stage,
-            list_complete=list_complete,
+            list_complete=ctx.list_complete if list_complete is None else list_complete,
         )
         if snap is not None:
             await task_ledger.broadcast_serialized(snap)
@@ -526,7 +527,6 @@ async def _download_single_item(
                 "attempts_delta": 1,
             }
         ],
-        list_complete=True,
         force=True,
     )
 
@@ -568,7 +568,6 @@ async def _download_single_item(
             f"下载中 {title[:24]} {stage_text.replace('下载中 ', '')}",
             ledger_stage="downloading",
             ledger_entries=ledger_stage_entries,
-            list_complete=True,
             force=(done_bytes == 0),
         )
 
@@ -638,7 +637,6 @@ async def _download_single_item(
                 f"已完成 {title[:24]}",
                 ledger_stage="downloading",
                 ledger_entries=ledger_entries,
-                list_complete=True,
                 force=True,
             )
             return "completed", landed
@@ -702,7 +700,6 @@ async def _mark_item_failed(
                 "attempts_delta": max(0, int(attempts or 1) - 1),
             }
         ],
-        list_complete=True,
         force=True,
     )
     return "failed", err_msg
@@ -1005,6 +1002,7 @@ async def native_download_user(
             if fetch_error:
                 stage_msg = f"列表翻页中途异常（已获取 {total_discovered} 个）：{fetch_error[:40]}"
             ledger_init_stage = "downloading"
+            ctx.list_complete = bool(fetch_res.list_complete and not fetch_error and not incomplete_fetch_error)
             if ctx.ledger_on and task_id:
                 snap = task_ledger.upsert_items_sync(
                     task_id,
@@ -1012,12 +1010,12 @@ async def native_download_user(
                     progress=ctx.progress_start,
                     msg=stage_msg,
                     stage=ledger_init_stage,
-                    list_complete=True,
+                    list_complete=ctx.list_complete,
                 )
                 if snap is not None:
                     await task_ledger.broadcast_serialized(snap)
             else:
-                await _report_progress(ctx, 0.0, stage_msg, ledger_stage="downloading", list_complete=True, force=True)
+                await _report_progress(ctx, 0.0, stage_msg, ledger_stage="downloading", force=True)
 
             new_files: list[str] = []
             failed_count = 0
@@ -1091,7 +1089,7 @@ async def native_download_user(
                 "failed_count": failed_count,
                 "failed_files": failed_errors,
                 "discovered_count": total_discovered,
-                "list_complete": bool(fetch_res.list_complete),
+                "list_complete": ctx.list_complete,
                 "cancelled": False,
             }
     except (asyncio.CancelledError, TaskCancelledError):

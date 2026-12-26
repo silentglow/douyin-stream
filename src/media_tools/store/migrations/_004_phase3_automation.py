@@ -21,6 +21,17 @@ def _add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, de
 
 
 def _migrate_user_info_web(conn: sqlite3.Connection) -> None:
+    conn.execute("SAVEPOINT migrate_user_info_web")
+    try:
+        _ensure_user_info_web(conn)
+    except sqlite3.Error:
+        conn.execute("ROLLBACK TO migrate_user_info_web")
+        raise
+    finally:
+        conn.execute("RELEASE migrate_user_info_web")
+
+
+def _ensure_user_info_web(conn: sqlite3.Connection) -> None:
     from media_tools.store.db import get_table_pk_columns
     from media_tools.store.schema.user_info import USER_INFO_WEB_COLUMNS
     from media_tools.store.schema.user_info import create_table as create_user_info_table
@@ -52,18 +63,11 @@ def _migrate_user_info_web(conn: sqlite3.Connection) -> None:
         cols_sql = ", ".join(names)
         fields_sql = ", ".join(f"{name} {definition}" for name, definition in USER_INFO_WEB_COLUMNS)
         conn.execute(f"CREATE TABLE user_info_web__p3 ({fields_sql})")
-        for r in conn.execute(
-            f"SELECT rowid, {cols_sql} FROM user_info_web WHERE sec_user_id IS NOT NULL ORDER BY rowid ASC"
-        ).fetchall():
-            sec_uid = str(r[1] or "")
-            if not sec_uid:
-                continue
-            conn.execute("DELETE FROM user_info_web__p3 WHERE sec_user_id = ?", (sec_uid,))
-            placeholders = ", ".join(["?"] * len(names))
-            conn.execute(
-                f"INSERT INTO user_info_web__p3 ({cols_sql}) VALUES ({placeholders})",
-                tuple(r[i + 1] for i in range(len(names))),
-            )
+        selected = ", ".join("NULLIF(sec_user_id, '')" if name == "sec_user_id" else name for name in names)
+        conn.execute(
+            f"INSERT OR REPLACE INTO user_info_web__p3 ({cols_sql}) "
+            f"SELECT {selected} FROM user_info_web ORDER BY rowid ASC"
+        )
         conn.execute("DROP TABLE user_info_web")
         conn.execute("ALTER TABLE user_info_web__p3 RENAME TO user_info_web")
     else:

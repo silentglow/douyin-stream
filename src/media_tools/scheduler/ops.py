@@ -394,8 +394,7 @@ async def _mark_task_cancelled(task_id: str, task_type: str) -> None:
             preserve_completed=True,
             clear_suspend=False,
             msg="服务关闭，任务已回队列等待重启续跑",
-            shutdown_requeue=True,
-            require_statuses=("PENDING", "RUNNING", "PAUSED"),
+            require_statuses=("PENDING", "RUNNING"),
         )
         return
 

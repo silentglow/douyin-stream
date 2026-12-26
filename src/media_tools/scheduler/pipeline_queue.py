@@ -271,7 +271,6 @@ def requeue_task_sync(
     clear_suspend: bool = True,
     msg: str | None = None,
     inc_retry: bool = False,
-    shutdown_requeue: bool = False,
     require_statuses: tuple[str, ...] | None = None,
 ) -> dict[str, Any] | None:
     snap: dict[str, Any] | None = None
@@ -292,7 +291,7 @@ def requeue_task_sync(
         payload.pop("failed", None)
         payload["_list_complete"] = False
         payload["_resumed"] = True
-        payload["_shutdown_requeue"] = bool(shutdown_requeue)
+        payload.pop("_shutdown_requeue", None)
         if clear_suspend:
             payload.pop("suspend_reason", None)
         if inc_retry:
@@ -350,7 +349,6 @@ async def requeue_task(
     clear_suspend: bool = True,
     msg: str | None = None,
     inc_retry: bool = False,
-    shutdown_requeue: bool = False,
 ) -> dict[str, Any] | None:
     return requeue_task_sync(
         task_id,
@@ -359,7 +357,6 @@ async def requeue_task(
         clear_suspend=clear_suspend,
         msg=msg,
         inc_retry=inc_retry,
-        shutdown_requeue=shutdown_requeue,
     )
 
 
@@ -370,7 +367,7 @@ def recover_startup_tasks() -> set[str]:
     now = datetime.now()
     now_iso = now.isoformat()
     with task_ledger.ledger_conn() as conn:
-        rows = conn.execute("SELECT * FROM task_queue WHERE status IN ('RUNNING', 'PENDING', 'CANCELLED')").fetchall()
+        rows = conn.execute("SELECT * FROM task_queue WHERE status IN ('RUNNING', 'PENDING')").fetchall()
         for row in rows:
             payload = _parse_dict(row["payload"])
             if not task_ledger.is_pipeline_managed_payload(payload):
@@ -380,8 +377,7 @@ def recover_startup_tasks() -> set[str]:
             protected_ids.add(tid)
             if status == "PENDING":
                 continue
-            if status == "CANCELLED" and not payload.get("_shutdown_requeue"):
-                continue
+            payload.pop("_shutdown_requeue", None)
             conn.execute(
                 "UPDATE task_items SET status = 'pending', error_msg = NULL, error_type = NULL, updated_at = ? "
                 "WHERE task_id = ? AND status IN ('running', 'failed')",

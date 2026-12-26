@@ -196,11 +196,10 @@ async def test_gateway_parity_cursor_interval_and_stop(native_env, monkeypatch):
             _raw_aweme("7300000000000000101", _ms(2026, 3, 19), url=v_ok),  # 重复跳过
         ],
     }
-    # 第 2 页：1 个区间内、1 个刚好等于下界、随后 1 个早于下界（触发即停，后面再新也不收）
     page2 = {
         "status_code": 0,
         "has_more": 1,
-        "max_cursor": _ms(2026, 3, 10, 0),
+        "max_cursor": start_ms - 60_000,
         "aweme_list": [
             _raw_aweme("7300000000000000201", _ms(2026, 3, 11), url=v_ok),
             _raw_aweme("7300000000000000202", start_ms, url=v_ok),
@@ -264,14 +263,13 @@ async def test_gateway_parity_cursor_interval_and_stop(native_env, monkeypatch):
         "7300000000000000102",
         "7300000000000000201",
         "7300000000000000202",
+        "7300000000000000204",
     }
     assert {a.aweme_id for a in res.items} == expected_ids
     assert res.pages_fetched == 2
     assert res.list_complete is True
     assert res.fetch_error == ""
-    # raw_item_count：页1 有 4 个去重原始 ID（105 晚于上界在累计前 continue）；
-    # 页2 有 2 个（203 早于下界直接 break 不计入，204 在 break 后也不计）→ 共 6 个
-    assert res.raw_item_count == 6
+    assert res.raw_item_count == 7
 
     # max_counts 截断：请求 count 必须收窄为剩余所需数量
     requested.clear()

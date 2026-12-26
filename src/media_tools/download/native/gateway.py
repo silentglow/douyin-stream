@@ -363,14 +363,11 @@ class DouyinMetadataGateway:
                     if not result.nickname and author.get("nickname"):
                         result.nickname = str(author.get("nickname"))
 
-            reached_before_start = False
             for a in aweme_list:
                 create_time_sec = _to_int(a.get("create_time"), 0)
                 create_ms = create_time_sec * 1000
                 if start_ms > 0 and create_time_sec > 0 and create_ms < start_ms:
-                    # 列表按时间倒序：一旦早于下界即到达目标范围边界，停止本页后续更旧作品与翻页
-                    reached_before_start = True
-                    break
+                    continue
                 if end_ms > 0 and create_time_sec > 0 and create_ms > end_ms:
                     continue
                 raw_aid = str(a.get("aweme_id") or "").strip()
@@ -392,26 +389,18 @@ class DouyinMetadataGateway:
                 result.list_complete = False
                 break
 
-            if reached_before_start:
-                result.list_complete = True
-                break
-
             if not has_more:
                 result.list_complete = True
                 break
 
             # has_more=1 但本页原始为空：抖音偶发空页时防御性停止，避免死循环
             if not aweme_list:
-                result.list_complete = False
+                result.fetch_error = "作品列表仍有下一页，但本页为空"
                 break
 
             next_cursor = _to_int(data.get("max_cursor"), 0)
-            if next_cursor <= 0:
-                result.list_complete = False
-                break
-            if next_cursor in seen_cursors:
-                # 游标未推进，防死循环
-                result.list_complete = False
+            if next_cursor <= 0 or next_cursor in seen_cursors:
+                result.fetch_error = "作品列表分页游标无效或重复"
                 break
             if start_ms > 0 and next_cursor < start_ms:
                 # 下一页游标已早于时间下界

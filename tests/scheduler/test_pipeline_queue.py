@@ -233,6 +233,43 @@ async def test_dispatcher_priority_gate_and_per_creator_mutex(penv, monkeypatch)
         await asyncio.gather(*list(d._tasks.values()), return_exceptions=True)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ledger_flag", [False, True])
+async def test_cancel_after_shutdown_requeue_is_terminal(penv, ledger_flag):
+    penv.set_setting("task_ledger_enabled", ledger_flag)
+    task_type = "creator_sync_incremental"
+    task_id, _ = pq.enqueue_task_sync(task_type, {"uid": UID_A})
+    dispatcher = pq.PersistentQueueDispatcher()
+    assert dispatcher._claim_one_sync()[0] == task_id
+    penv.monkeypatch.setattr(background, "_shutting_down", True)
+    await ops._mark_task_cancelled(task_id, task_type)
+    assert penv.row(task_id)["status"] == "PENDING"
+    penv.monkeypatch.setattr(background, "_shutting_down", False)
+    assert task_id in pq.recover_startup_tasks()
+    assert dispatcher._claim_one_sync()[0] == task_id
+    await ops._mark_task_cancelled(task_id, task_type)
+    assert penv.row(task_id)["status"] == "CANCELLED"
+    assert "_shutdown_requeue" not in json.loads(penv.row(task_id)["payload"])
+    with task_ledger.ledger_conn() as conn:
+        conn.execute(
+            "UPDATE task_queue SET payload=json_set(payload, '$._shutdown_requeue', 1) WHERE task_id=?", (task_id,)
+        )
+    assert task_id not in pq.recover_startup_tasks()
+    assert dispatcher._claim_one_sync() is None
+    assert penv.row(task_id)["status"] == "CANCELLED"
+
+
+@pytest.mark.asyncio
+async def test_shutdown_keeps_paused_managed_task(penv):
+    task_type = "creator_sync_incremental"
+    task_id, _ = pq.enqueue_task_sync(task_type, {"uid": UID_A})
+    assert penv.client.post(f"/api/v1/tasks/{task_id}/pause").status_code == 200
+    penv.monkeypatch.setattr(background, "_shutting_down", True)
+    await ops._mark_task_cancelled(task_id, task_type)
+    pq.recover_startup_tasks()
+    assert penv.row(task_id)["status"] == "PAUSED"
+
+
 def test_recover_startup_and_stale_cleanup_protection(penv):
     managed_tid, _ = pq.enqueue_task_sync("creator_sync_incremental", {"uid": UID_A})
     with task_ledger.ledger_conn() as conn:
@@ -383,6 +420,21 @@ def test_system_jobs_and_atomic_settings_validation(penv):
     assert core_config.is_auto_pipeline_enabled() is True
     assert core_config.get_download_engine() == "native"
     assert core_config.get_pipeline_max_concurrent_tasks() == 1
+
+
+def test_global_settings_roll_back_when_second_write_fails(penv):
+    penv.set_setting("concurrency", 3)
+    penv.set_setting("auto_delete", True)
+    with sqlite3.connect(penv.db_file) as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_second BEFORE INSERT ON SystemSettings WHEN NEW.key='auto_delete' "
+            "BEGIN SELECT RAISE(ABORT,'injected'); END"
+        )
+    response = penv.client.post("/api/v1/settings/global", json={"concurrency": 7, "auto_delete": False})
+    assert response.status_code == 500
+    core_config._invalidate_settings_cache()
+    assert core_config.get_runtime_setting_int("concurrency") == 3
+    assert core_config.get_runtime_setting_bool("auto_delete") is True
 
 
 def test_managed_pause_resume_rerun_and_ledger_isolation(penv, monkeypatch):

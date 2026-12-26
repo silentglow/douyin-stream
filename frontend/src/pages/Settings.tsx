@@ -54,6 +54,9 @@ export default function Settings() {
     exportFormat,
     downloadEngine,
     autoPipelineEnabled,
+    pipelineConcurrency,
+    savingConcurrency,
+    handleChangeConcurrency,
     taskLedgerEnabled,
     transcriptOutputDir,
     setTranscriptOutputDir,
@@ -185,6 +188,9 @@ export default function Settings() {
           handleChangeDownloadEngine={handleChangeDownloadEngine}
           autoPipelineEnabled={autoPipelineEnabled}
           handleToggleAutoPipeline={handleToggleAutoPipeline}
+          pipelineConcurrency={pipelineConcurrency}
+          savingConcurrency={savingConcurrency}
+          handleChangeConcurrency={handleChangeConcurrency}
           taskLedgerEnabled={taskLedgerEnabled}
           handleToggleTaskLedger={handleToggleTaskLedger}
           transcriptOutputDir={transcriptOutputDir}

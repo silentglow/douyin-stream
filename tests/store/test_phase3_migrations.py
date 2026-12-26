@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -76,6 +78,23 @@ def test_new_db_schema_and_f2_upsert_is_idempotent(isolated_db):
         assert null_rows == 0
     finally:
         conn.close()
+
+
+def test_migration_preserves_legacy_users_without_sec_uid(isolated_db):
+    with sqlite3.connect(isolated_db["db_file"]) as conn:
+        conn.execute("DROP TABLE user_info_web")
+        conn.execute("CREATE TABLE user_info_web (uid TEXT PRIMARY KEY, sec_user_id TEXT, nickname TEXT)")
+        conn.executemany(
+            "INSERT INTO user_info_web VALUES (?, ?, ?)",
+            [("one", None, "甲"), ("two", "", "乙"), ("three", "", "丙"), ("four", "sec-4", "丁")],
+        )
+    for _ in range(2):
+        store_db.init_db(str(isolated_db["db_file"]))
+    with sqlite3.connect(isolated_db["db_file"]) as conn:
+        assert dict(conn.execute("SELECT uid, nickname FROM user_info_web")) == {
+            "one": "甲", "two": "乙", "three": "丙", "four": "丁",
+        }
+        assert conn.execute("SELECT count(*) FROM user_info_web WHERE sec_user_id IS NULL").fetchone()[0] == 3
 
 
 def test_migration_handles_legacy_uid_pk_with_duplicate_sec_uids(isolated_db):
@@ -221,6 +240,53 @@ def test_prod_db_copy_migration_preserves_rows_and_prod_untouched(isolated_db):
         store_db.close_db_connection()
         store_db.set_db_path(prev)
         store_db.reset_db_cache()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ledger_enabled", [False, True])
+@pytest.mark.parametrize("scenario", ["missing", "empty", "unrelated", "ambiguous", "valid"])
+async def test_batch_archive_requires_unique_source_and_nonempty_transcript(
+    isolated_db, monkeypatch, ledger_enabled, scenario
+):
+    from media_tools.transcribe.models import BatchReport
+    from media_tools.workers.transcribe import transcribe_files
+
+    download_dir = isolated_db["dl_dir"]
+    output_dir = isolated_db["tr_dir"]
+    video = download_dir / "first" / "same.mp4"
+    other = download_dir / "second" / video.name
+    for path in (video, other):
+        path.parent.mkdir()
+        path.write_bytes(b"video")
+    with sqlite3.connect(isolated_db["db_file"]) as conn:
+        rows = [("first", "first/same.mp4"), ("second", "second/same.mp4")]
+        if scenario == "ambiguous":
+            rows.append(("duplicate", "first/same.mp4"))
+        conn.executemany(
+            "INSERT INTO media_assets(asset_id, creator_uid, title, video_path, video_status, transcript_status) "
+            "VALUES (?, 'uid', 'title', ?, 'downloaded', 'pending')", rows,
+        )
+    entry = {"video_path": str(other if scenario == "unrelated" else video), "success": True}
+    if scenario != "missing":
+        (output_dir / "note.md").write_text("" if scenario == "empty" else "正文", encoding="utf-8")
+        entry["transcript_path"] = "note.md"
+    report = BatchReport(total=1, success=1, results=[entry])
+    orchestrator = SimpleNamespace(transcribe_batch=AsyncMock(return_value=report))
+    monkeypatch.setattr("media_tools.scheduler.ledger.is_ledger_enabled", lambda: ledger_enabled)
+    monkeypatch.setattr(core_config, "load_pipeline_config", lambda: SimpleNamespace(output_dir=output_dir))
+    monkeypatch.setattr("media_tools.transcribe.service.create_orchestrator", lambda *args, **kwargs: orchestrator)
+    result = await transcribe_files("", AsyncMock(), [str(video)], "first", auto_delete=True)
+    valid = scenario == "valid"
+    assert result["success_count"] == int(valid)
+    assert result["failed_count"] == int(not valid)
+    assert video.exists() is not valid
+    assert other.is_file()
+    if not valid:
+        assert result["subtasks"][0]["error_type"] == "archive_error"
+    with sqlite3.connect(isolated_db["db_file"]) as conn:
+        statuses = dict(conn.execute("SELECT asset_id, video_status FROM media_assets"))
+        assert statuses["first"] == ("archived" if valid else "downloaded")
+        assert statuses["second"] == "downloaded"
 
 
 def test_archive_completed_transcript_requires_existing_transcript_in_root(isolated_db):

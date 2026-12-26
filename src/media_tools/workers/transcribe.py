@@ -8,11 +8,13 @@ import logging
 import sqlite3
 from pathlib import Path
 
+from media_tools.transcribe.task_helpers import archive_batch_sources
+
 logger = logging.getLogger(__name__)
 
 
 async def _transcribe_files_legacy(task_id: str, _progress_fn, new_files: list, display_name: str, auto_delete: bool = False):
-    """开关关闭时的原始转写流程（逐字保留，保证切回旧路后行为完全不变）。"""
+    """账本关闭时的批量转写流程。"""
     from media_tools.core.config import load_pipeline_config
     from media_tools.transcribe.service import create_orchestrator
 
@@ -42,7 +44,8 @@ async def _transcribe_files_legacy(task_id: str, _progress_fn, new_files: list, 
             "result_summary": {"success": 0, "failed": total, "skipped": 0, "total": total},
         }
 
-    # 从 report 构建统计和子任务列表
+    if auto_delete:
+        archive_batch_sources(video_paths, report, pipeline_config.output_dir)
     success_count = report.success
     failed_count = report.failed
 
@@ -58,26 +61,11 @@ async def _transcribe_files_legacy(task_id: str, _progress_fn, new_files: list, 
                     "title": title,
                     "status": "failed",
                     "error": f"[{error_type}] {error_msg}",
+                    "error_type": error_type,
                     "video_path": r.get("video_path"),
                 }
             )
 
-    # 删除已成功转写的源视频
-    if auto_delete:
-        from media_tools.assets.service import MediaAssetService
-
-        for r in report.results:
-            if r.get("success"):
-                vp = Path(r.get("video_path", ""))
-                if MediaAssetService.mark_archived(vp):
-                    try:
-                        vp.unlink()
-                    except FileNotFoundError:
-                        pass
-                    except OSError as e:
-                        logger.error(f"删除转写后视频失败: {vp}, {e}")
-                else:
-                    logger.warning(f"归档标记未命中记录，保留源视频: {vp}")
 
     result_summary = {
         "success": success_count,
@@ -297,6 +285,8 @@ async def transcribe_files(task_id: str, _progress_fn, new_files: list, display_
     subtasks = []
     seen_paths: set[str] = set()
     if report is not None:
+        if auto_delete:
+            archive_batch_sources(video_paths, report, pipeline_config.output_dir)
         for r in report.results:
             vp_str = str(r.get("video_path") or "")
             if vp_str:
@@ -328,22 +318,6 @@ async def transcribe_files(task_id: str, _progress_fn, new_files: list, display_
     success_count = sum(1 for s in subtasks if s.get("status") == "completed")
     failed_count = total - success_count
 
-    # 删除已成功转写的源视频
-    if auto_delete and success_count > 0:
-        from media_tools.assets.service import MediaAssetService
-
-        for r in (report.results if report is not None else []):
-            if r.get("success"):
-                vp = Path(r.get("video_path", ""))
-                try:
-                    if MediaAssetService.mark_archived(vp):
-                        vp.unlink()
-                    else:
-                        logger.warning(f"归档标记未命中记录，保留源视频: {vp}")
-                except FileNotFoundError:
-                    pass
-                except OSError as e:
-                    logger.error(f"删除转写后视频失败: {vp}, {e}")
 
     result_summary = {
         "success": success_count,

@@ -216,6 +216,7 @@ scripts/*
 
 !tests/
 tests/*
+!tests/conftest.py
 !tests/regression/
 !tests/regression/**
 !tests/bilibili/

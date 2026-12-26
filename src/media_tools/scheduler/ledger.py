@@ -67,6 +67,7 @@ RUNTIME_PAYLOAD_KEYS = frozenset(
         "_retry_count",
         "_resumed",
         "_list_complete",
+        "_shutdown_requeue",
         "cleanup_failed_count",
         "cleanup_failed_paths",
         "cleanup_retry_at",

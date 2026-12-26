@@ -67,7 +67,7 @@ class TranscribeRunRepository:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
                 f"""
-                SELECT run_id, stage, record_id, gen_record_id, batch_id, export_task_id, export_url
+                SELECT run_id, video_path, stage, record_id, gen_record_id, batch_id, export_task_id, export_url
                 FROM transcribe_runs
                 WHERE asset_id = ? AND account_id = ?
                   AND gen_record_id IS NOT NULL AND gen_record_id != ''
@@ -177,7 +177,7 @@ class TranscribeRunRepository:
             conn.row_factory = sqlite3.Row
             row = conn.execute(
                 """
-                SELECT run_id, transcript_path, account_id
+                SELECT run_id, video_path, transcript_path, account_id
                 FROM transcribe_runs
                 WHERE asset_id = ? AND stage = 'saved'
                   AND transcript_path IS NOT NULL AND transcript_path != ''

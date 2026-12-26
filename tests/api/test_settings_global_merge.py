@@ -9,16 +9,11 @@ from media_tools.api.app import app
 
 def test_update_global_settings_supports_patch_semantics() -> None:
     client = TestClient(app)
-    calls: list[tuple[str, object]] = []
-
-    def _set(key: str, value: object) -> None:
-        calls.append((key, value))
-
-    with patch("media_tools.api.routers.settings.set_runtime_setting", side_effect=_set):
+    with patch("media_tools.api.routers.settings.set_runtime_settings") as save:
         resp = client.post("/api/v1/settings/global", json={"auto_transcribe": True})
 
     assert resp.status_code == 200
-    assert calls == [("auto_transcribe", True)]
+    save.assert_called_once_with({"auto_transcribe": True})
 
 
 def test_update_global_settings_rejects_empty_patch() -> None:
@@ -29,7 +24,7 @@ def test_update_global_settings_rejects_empty_patch() -> None:
 
 def test_update_global_settings_rejects_concurrency_below_1() -> None:
     client = TestClient(app)
-    with patch("media_tools.api.routers.settings.set_runtime_setting"):
+    with patch("media_tools.api.routers.settings.set_runtime_settings"):
         resp = client.post("/api/v1/settings/global", json={"concurrency": 0})
     assert resp.status_code == 400
     assert "1-100" in resp.json()["message"]
@@ -37,7 +32,7 @@ def test_update_global_settings_rejects_concurrency_below_1() -> None:
 
 def test_update_global_settings_rejects_concurrency_above_100() -> None:
     client = TestClient(app)
-    with patch("media_tools.api.routers.settings.set_runtime_setting"):
+    with patch("media_tools.api.routers.settings.set_runtime_settings"):
         resp = client.post("/api/v1/settings/global", json={"concurrency": 101})
     assert resp.status_code == 400
     assert "1-100" in resp.json()["message"]
@@ -45,12 +40,7 @@ def test_update_global_settings_rejects_concurrency_above_100() -> None:
 
 def test_update_global_settings_accepts_concurrency_in_range() -> None:
     client = TestClient(app)
-    calls: list[tuple[str, object]] = []
-
-    def _set(key: str, value: object) -> None:
-        calls.append((key, value))
-
-    with patch("media_tools.api.routers.settings.set_runtime_setting", side_effect=_set):
+    with patch("media_tools.api.routers.settings.set_runtime_settings") as save:
         resp = client.post("/api/v1/settings/global", json={"concurrency": 20})
     assert resp.status_code == 200
-    assert ("concurrency", 20) in calls
+    save.assert_called_once_with({"concurrency": 20})

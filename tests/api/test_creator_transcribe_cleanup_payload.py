@@ -13,6 +13,9 @@ def test_creator_transcribe_writes_cleanup_payload_and_deletes_files(tmp_path: P
     downloads = tmp_path / "downloads"
     project_root = tmp_path / "proj"
     transcripts_root = project_root / "transcripts"
+    transcripts_root.mkdir(parents=True)
+    transcript = transcripts_root / "a.md"
+    transcript.write_text("正文", encoding="utf-8")
 
     creator_folder = "alice"
     video_dir = downloads / creator_folder
@@ -24,7 +27,9 @@ def test_creator_transcribe_writes_cleanup_payload_and_deletes_files(tmp_path: P
     wav.write_bytes(b"2")
     tmp.write_bytes(b"3")
 
-    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    db_file = str(tmp_path / "creator.db")
+    monkeypatch.setattr("media_tools.store.db._db_path", db_file)
+    conn = sqlite3.connect(db_file, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.executescript(
         """
@@ -43,6 +48,8 @@ def test_creator_transcribe_writes_cleanup_payload_and_deletes_files(tmp_path: P
           video_path TEXT,
           video_status TEXT,
           transcript_status TEXT,
+          transcript_path TEXT,
+          transcript_last_error TEXT,
           folder_path TEXT,
           create_time TEXT,
           update_time TEXT
@@ -81,7 +88,8 @@ def test_creator_transcribe_writes_cleanup_payload_and_deletes_files(tmp_path: P
 
     @contextmanager
     def _get_conn():  # noqa: ANN001
-        yield conn
+        with conn:
+            yield conn
 
     monkeypatch.setattr("media_tools.workers.creator_transcribe_worker.get_db_connection", _get_conn)
     monkeypatch.setattr("media_tools.scheduler.ops.get_db_connection", _get_conn)
@@ -91,6 +99,7 @@ def test_creator_transcribe_writes_cleanup_payload_and_deletes_files(tmp_path: P
     monkeypatch.setattr("media_tools.core.config.get_download_path", lambda: downloads)
     monkeypatch.setattr("media_tools.workers.creator_transcribe_worker.get_download_path", lambda: downloads)
     monkeypatch.setattr("media_tools.workers.creator_transcribe_worker.get_transcripts_path", lambda: transcripts_root)
+    monkeypatch.setattr("media_tools.common.paths.get_transcripts_path", lambda: transcripts_root)
     monkeypatch.setenv("MEDIA_TOOLS_CLEANUP_RETRY_DELAY", "0")
 
     async def _fake_run_local_transcribe(file_paths, update_progress_fn=None, delete_after=False, task_id=None):  # noqa: ANN001
@@ -99,6 +108,7 @@ def test_creator_transcribe_writes_cleanup_payload_and_deletes_files(tmp_path: P
             "failed_count": 0,
             "total": 1,
             "success_paths": [str(video)],
+            "transcript_files": {str(video): str(transcript)},
             "failed_paths": [],
             "subtasks": [],
         }

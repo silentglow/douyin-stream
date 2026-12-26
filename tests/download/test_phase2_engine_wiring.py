@@ -562,7 +562,8 @@ async def test_download_worker_native_end_to_end_partial_failure(wiring_env, mon
 
 
 @pytest.mark.asyncio
-async def test_run_pipeline_and_batch_use_native_async_without_legacy_thread_router(wiring_env, monkeypatch):
+@pytest.mark.parametrize("delete_after", [False, True])
+async def test_run_pipeline_and_batch_use_native_async_without_legacy_thread_router(wiring_env, monkeypatch, delete_after):
     wiring_env.set_engine("native")
     calls: list[dict] = []
 
@@ -592,16 +593,22 @@ async def test_run_pipeline_and_batch_use_native_async_without_legacy_thread_rou
         progresses.append((args, kwargs))
 
     u_profile = "https://www.douyin.com/user/MS4wLjABAAAA_x"
-    out = await tw.run_pipeline_for_user(u_profile, 5, _prog, task_id=None)
-    assert out["success_count"] == 1 and len(calls) == 1
+    out = await tw.run_pipeline_for_user(u_profile, 5, _prog, task_id=None, delete_after=delete_after)
+    assert len(calls) == 1
+    assert out["success_count"] == (0 if delete_after else 1)
+    assert out["failed_count"] == int(delete_after)
+    assert (wiring_env.dl_dir / "v1.mp4").is_file()
     assert calls[0]["loop"] is asyncio.get_running_loop()
     assert calls[0]["kwargs"]["progress_end"] == 0.4
     assert calls[0]["kwargs"]["task_type"] == "pipeline"
 
     calls.clear()
     u2 = "https://www.douyin.com/video/7300000000000000001"
-    out_b = await tw.run_batch_pipeline([u2, u2], _prog, task_id=None)
-    assert len(calls) == 2 and out_b["success_count"] == 2
+    out_b = await tw.run_batch_pipeline([u2, u2], _prog, task_id=None, delete_after=delete_after)
+    assert len(calls) == 2
+    assert out_b["success_count"] == (0 if delete_after else 2)
+    assert out_b["failed_count"] == (2 if delete_after else 0)
+    assert len(list(wiring_env.dl_dir.glob("*.mp4"))) == 2
     assert all(c["kwargs"]["task_type"] == "pipeline" for c in calls)
 
 

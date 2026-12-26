@@ -18,12 +18,17 @@ def test_transcripts_path_defaults_to_project_transcripts(tmp_path, monkeypatch)
 
 def test_transcripts_path_uses_custom_dir(tmp_path, monkeypatch) -> None:
     from media_tools.common.paths import get_transcripts_path
+    from media_tools.core.config import load_pipeline_config
 
     custom = tmp_path / "custom-docs"
     custom.mkdir()
     _patch(monkeypatch, root=tmp_path, setting=str(custom))
 
     assert get_transcripts_path() == custom
+    monkeypatch.delenv("PIPELINE_OUTPUT_DIR", raising=False)
+    assert load_pipeline_config().output_dir == str(custom)
+    monkeypatch.setenv("PIPELINE_OUTPUT_DIR", str(tmp_path / "override"))
+    assert load_pipeline_config().output_dir == str(tmp_path / "override")
 
 
 def test_transcripts_path_normalizes_project_root_setting(tmp_path, monkeypatch) -> None:

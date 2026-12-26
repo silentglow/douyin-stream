@@ -1,7 +1,7 @@
 """MediaAssetService 的 round-trip 测试。
 
 覆盖：mark_downloaded（INSERT/UPDATE 语义）、mark_transcribe_running、
-mark_transcribe_failed（aweme 路径 + 通用 LIKE 路径）、mark_transcribe_completed
+mark_transcribe_failed（下载目录相对路径 + 本地绝对路径）、mark_transcribe_completed
 （清错）、find_pending_to_transcribe 各种过滤组合。
 """
 
@@ -134,7 +134,7 @@ def test_mark_transcribe_failed_aweme_path(db: sqlite3.Connection) -> None:
     assert row["last_task_id"] == "task-B"
 
 
-def test_mark_transcribe_failed_like_path_for_local_files(db: sqlite3.Connection) -> None:
+def test_mark_transcribe_failed_absolute_path_for_local_files(db: sqlite3.Connection) -> None:
     from media_tools.assets.service import MediaAssetService
 
     db.execute(
@@ -152,6 +152,41 @@ def test_mark_transcribe_failed_like_path_for_local_files(db: sqlite3.Connection
     row = _row(db, "local:abc")
     assert row["transcript_status"] == "failed"
     assert row["transcript_error_type"] == "quota"
+
+
+@pytest.mark.parametrize("filename", ["clip.mp4", "123456789012345.mp4"])
+def test_transcription_matches_only_one_exact_path(db, tmp_path, monkeypatch, filename):
+    from media_tools.assets.service import MediaAssetService
+
+    monkeypatch.setattr("media_tools.core.config.get_download_path", lambda: tmp_path)
+    first = tmp_path / "first" / filename
+    second = tmp_path / "second" / filename
+    unknown = tmp_path / "other" / filename
+    db.executemany(
+        "INSERT INTO media_assets (asset_id, creator_uid, video_path, source_url, title, update_time) "
+        "VALUES (?, 'owner', ?, ?, ?, ?)",
+        [
+            ("registered", str(first.relative_to(tmp_path)), "", first.stem, "2024"),
+            ("123456789012345", "", str(second), second.stem, "2025"),
+        ],
+    )
+    assert MediaAssetService.find_asset_id_for_video_path(first) == "registered"
+    assert MediaAssetService.find_asset_id_for_video_path(second) == "123456789012345"
+    assert MediaAssetService.find_asset_id_for_video_path(unknown) is None
+    MediaAssetService.mark_transcribe_completed(
+        video_path=first, transcript_path=tmp_path / "first.md", output_dir=tmp_path,
+    )
+    db.execute("INSERT INTO media_assets (asset_id, video_path) VALUES ('duplicate', ?)", (str(first),))
+    for path in (unknown, first):
+        assert MediaAssetService.find_asset_id_for_video_path(path) is None
+        MediaAssetService.mark_transcribe_failed(video_path=path, error_type="network", error_message="lost")
+        MediaAssetService.mark_transcribe_completed(
+            video_path=path, transcript_path=tmp_path / "other.md", output_dir=tmp_path,
+        )
+    assert _row(db, "registered")["transcript_path"] == "first.md"
+    assert _row(db, "123456789012345")["transcript_status"] == "none"
+    assert _row(db, "duplicate")["transcript_status"] == "none"
+    assert db.execute("SELECT SUM(transcript_retry_count) FROM media_assets").fetchone()[0] == 0
 
 
 def test_mark_archived_matches_local_source_url(db: sqlite3.Connection, tmp_path: Path) -> None:

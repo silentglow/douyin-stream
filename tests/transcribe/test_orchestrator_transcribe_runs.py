@@ -4,7 +4,7 @@
 - 没有 resumable run 时 -> create 新 run，最终 mark_saved
 - 已有 stage='uploaded' 的 run（同 asset+account） -> 复用 run_id（不新建）
 - flow 抛错 -> mark_failed 写入正确的 stage / error_type
-- asset_id 解析三段式 fallback 走 DB by video_path
+- asset_id 按视频路径精确匹配，避免复用同名文件的缓存
 """
 
 from __future__ import annotations
@@ -73,6 +73,55 @@ def _seed_asset(db: sqlite3.Connection, *, asset_id: str, video_path: Path) -> N
         """,
         (asset_id, "u1", asset_id, str(video_path)),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior", ["other_asset", "wrong_path", "wrong_checkpoint", "directory", "valid"])
+async def test_only_reuse_matching_video_run(db, tmp_path, prior):
+    from media_tools.transcribe.export_utils import build_export_output_path
+
+    video = tmp_path / "current" / "123456789012345.mp4"
+    video.parent.mkdir()
+    video.write_bytes(b"video")
+    other = tmp_path / "other" / video.name
+    current_id = "987654321012345"
+    _seed_asset(db, asset_id=current_id, video_path=video)
+    _seed_asset(db, asset_id=video.stem, video_path=other)
+    run_id = TranscribeRunRepository.create(
+        asset_id=video.stem if prior == "other_asset" else current_id,
+        video_path=str(video if prior in ("directory", "valid") else other), account_id="acc-1",
+    )
+    cached = tmp_path / "out" / "cached.md"
+    cached.parent.mkdir()
+    cached.write_text("saved")
+    if prior == "wrong_checkpoint":
+        TranscribeRunRepository.update_stage(run_id, "uploaded", {"gen_record_id": "previous"})
+    else:
+        TranscribeRunRepository.mark_saved(run_id, str(cached.parent if prior == "directory" else cached))
+    orch = _build_orchestrator(tmp_path)
+    fresh = tmp_path / "out" / "fresh.md"
+    fresh.write_text("new")
+    flow = AsyncMock(return_value=FlowResult(record_id="rec", gen_record_id="gen", export_path=fresh, remote_deleted=False))
+    with (
+        patch("media_tools.transcribe.service.run_real_flow", flow),
+        patch("media_tools.transcribe.service._lookup_video_title", return_value="长" * 50),
+        patch("media_tools.assets.service.update_fts_for_asset"),
+    ):
+        result = await orch._transcribe_single_video(video)
+    assert result.success
+    if prior == "valid":
+        flow.assert_not_awaited()
+        assert result.transcript_path == cached
+        return
+    flow.assert_awaited_once()
+    assert result.transcript_path == fresh
+    kwargs = flow.await_args.kwargs
+    assert kwargs["run_id"] and kwargs["run_id"] != run_id
+    assert kwargs["resume_state"] is None
+    output = build_export_output_path(
+        input_path=video, output_dir=kwargs["download_dir"], export_config=kwargs["export_config"], title=kwargs["title"],
+    )
+    assert current_id in output.stem
 
 
 @pytest.mark.asyncio

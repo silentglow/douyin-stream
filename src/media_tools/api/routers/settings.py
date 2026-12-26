@@ -13,6 +13,7 @@ from media_tools.accounts.repository import AccountRepository, persist_nickname
 from media_tools.accounts.status import claim_qwen_quota, get_qwen_account_status
 from media_tools.bilibili.cookie_check import check_bilibili_cookie
 from media_tools.core.config import (
+    ConfigError,
     get_app_config,
     get_download_engine,
     get_pipeline_max_concurrent_tasks,
@@ -20,7 +21,7 @@ from media_tools.core.config import (
     get_runtime_setting_bool,
     get_runtime_setting_int,
     normalize_download_proxy,
-    set_runtime_setting,
+    set_runtime_settings,
 )
 from media_tools.core.cookie_manager import get_cookie_manager
 from media_tools.douyin.core.config_mgr import get_config
@@ -378,7 +379,7 @@ async def claim_qwen_quota_endpoint():
 @router.post("/global")
 def update_global_settings(req: GlobalSettingsRequest):
     try:
-        updates: dict[str, object] = {}
+        updates: dict[str, str | bool | int] = {}
         if req.concurrency is not None:
             if req.concurrency < 1 or req.concurrency > 100:
                 raise HTTPException(status_code=400, detail="concurrency 必须在 1-100 之间")
@@ -431,9 +432,8 @@ def update_global_settings(req: GlobalSettingsRequest):
 
         if not updates:
             raise HTTPException(status_code=400, detail="No fields to update")
-        for key, value in updates.items():
-            set_runtime_setting(key, value)
-        if "auto_pipeline_enabled" in updates or "task_ledger_enabled" in updates:
+        set_runtime_settings(updates)
+        if updates.keys() & {"auto_pipeline_enabled", "task_ledger_enabled", "pipeline_max_concurrent_tasks"}:
             from media_tools.scheduler.pipeline_queue import wake_pipeline_dispatcher_threadsafe
 
             wake_pipeline_dispatcher_threadsafe()
@@ -442,7 +442,7 @@ def update_global_settings(req: GlobalSettingsRequest):
         raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    except (sqlite3.Error, OSError) as e:
+    except (ConfigError, sqlite3.Error, OSError) as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 

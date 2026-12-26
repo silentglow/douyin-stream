@@ -10,8 +10,16 @@ import pytest
 from media_tools.store.db import local_asset_id
 
 
+@pytest.fixture(autouse=True)
+def _local_db_and_transcripts(tmp_path, monkeypatch):
+    monkeypatch.setattr("media_tools.store.db._db_path", str(tmp_path / "local.db"))
+    monkeypatch.setattr("media_tools.common.paths.get_transcripts_path", lambda: tmp_path / "transcripts")
+
+
 def _build_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    from media_tools.store.db import get_db_path
+
+    conn = sqlite3.connect(get_db_path(), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute(
         """
@@ -245,3 +253,47 @@ async def test_delete_after_removes_original_split_source_when_all_parts_succeed
     assert result["success_count"] == 2
     assert row["video_status"] == "archived"
     assert not video_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_split_source_delete_failure_restores_downloaded_status(tmp_path: Path, monkeypatch) -> None:
+    from media_tools.transcribe.worker import run_local_transcribe
+
+    output_dir = tmp_path / "transcripts"
+    video_path = tmp_path / "large.mp4"
+    video_path.write_bytes(b"v" * 10240)
+    part1 = tmp_path / "part1.mp4"
+    part1.write_bytes(b"p" * 10240)
+    transcript = output_dir / "part.md"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("part")
+    conn = _build_db()
+    asset_id = _insert_local_asset(conn, video_path=video_path, transcript_path=None, transcript_status="pending")
+
+    async def prepare(paths, update_progress_fn):
+        return [part1], {Path(paths[0]): [part1]}
+
+    class FakeOrchestrator:
+        _account_pool_service = _Pool()
+        on_progress = None
+
+        async def transcribe_batch(self, paths, resume=False):
+            return SimpleNamespace(results=[{"video_path": str(part1), "success": True, "transcript_path": "part.md"}], success=1, failed=0)
+
+    real_unlink = Path.unlink
+    def fail_source(self, missing_ok=False):
+        if self == video_path:
+            raise PermissionError("locked")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    with (
+        patch("media_tools.core.config.load_pipeline_config", return_value=SimpleNamespace(output_dir=str(output_dir), concurrency=1)),
+        patch("media_tools.transcribe.service.create_orchestrator", return_value=FakeOrchestrator()),
+        patch("media_tools.transcribe.worker._prepare_split_paths", new=prepare),
+        patch("media_tools.transcribe.worker.get_db_connection", return_value=conn),
+        patch("media_tools.assets.service.get_db_connection", return_value=conn),
+        patch.object(Path, "unlink", fail_source),
+    ):
+        await run_local_transcribe([str(video_path)], delete_after=True)
+    assert video_path.exists()
+    assert conn.execute("SELECT video_status FROM media_assets WHERE asset_id = ?", (asset_id,)).fetchone()[0] == "downloaded"

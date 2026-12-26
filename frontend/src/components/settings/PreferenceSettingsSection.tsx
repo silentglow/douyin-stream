@@ -2,6 +2,13 @@ import { Zap, Trash2, FileText, Globe, Download, Layers } from 'lucide-react';
 import { Switch } from '@/components/ui/switch';
 import { cn } from '@/lib/utils';
 import { SettingsGroup, SettingsItem } from '@/components/settings/SettingsLayout';
+import type { PipelineConcurrency } from '@/services/settings';
+
+const concurrencyOptions = [
+  { key: 'pipeline_max_concurrent_tasks', label: '同时运行的流水线任务数', max: 16 },
+  { key: 'pipeline_download_concurrency', label: '每个任务的下载并发数', max: 8 },
+  { key: 'pipeline_transcribe_concurrency', label: '每个任务的转写并发数', max: 8 },
+] as const;
 
 interface PreferenceSettingsSectionProps {
   autoTranscribe: boolean;
@@ -14,6 +21,9 @@ interface PreferenceSettingsSectionProps {
   handleChangeDownloadEngine: (v: string) => void;
   autoPipelineEnabled?: boolean;
   handleToggleAutoPipeline?: (v: boolean) => void;
+  pipelineConcurrency: PipelineConcurrency | null;
+  savingConcurrency: boolean;
+  handleChangeConcurrency: (key: keyof PipelineConcurrency, value: number) => void;
   taskLedgerEnabled?: boolean;
   handleToggleTaskLedger?: (v: boolean) => void;
   transcriptOutputDir: string;
@@ -38,6 +48,9 @@ export function PreferenceSettingsSection({
   handleChangeDownloadEngine,
   autoPipelineEnabled = false,
   handleToggleAutoPipeline = () => {},
+  pipelineConcurrency,
+  savingConcurrency,
+  handleChangeConcurrency,
   taskLedgerEnabled = false,
   handleToggleTaskLedger = () => {},
   transcriptOutputDir,
@@ -132,6 +145,27 @@ export function PreferenceSettingsSection({
         label="全自动流水线"
         value={<Switch checked={autoPipelineEnabled} onCheckedChange={handleToggleAutoPipeline} />}
       />
+      {pipelineConcurrency && concurrencyOptions.map(({ key, label, max }) => (
+        <SettingsItem
+          key={key}
+          icon={<Layers className="w-4 h-4 text-accent" />}
+          iconBg="bg-accent/10"
+          label={label}
+          value={
+            <select
+              aria-label={label}
+              className="rounded-md border border-border-subtle bg-surface px-3 py-1.5 text-sm text-fg-primary disabled:opacity-50"
+              value={pipelineConcurrency[key]}
+              disabled={savingConcurrency}
+              onChange={event => handleChangeConcurrency(key, Number(event.target.value))}
+            >
+              {Array.from({ length: max }, (_, index) => (
+                <option key={index + 1} value={index + 1}>{index + 1}</option>
+              ))}
+            </select>
+          }
+        />
+      ))}
       <SettingsItem
         icon={<Layers className="w-4 h-4 text-accent" />}
         iconBg="bg-accent/10"

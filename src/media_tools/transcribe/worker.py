@@ -8,7 +8,12 @@ from typing import Any
 
 from media_tools.logger import get_logger
 from media_tools.store.db import get_db_connection, local_asset_id
-from media_tools.transcribe.task_helpers import call_progress, create_managed_task, filter_supported_media_paths
+from media_tools.transcribe.task_helpers import (
+    archive_batch_sources,
+    call_progress,
+    create_managed_task,
+    filter_supported_media_paths,
+)
 
 logger = get_logger("pipeline")
 
@@ -48,7 +53,7 @@ def _lookup_recorded_transcript_file(video_path: Path, output_dir: Path) -> Path
     try:
         with get_db_connection() as conn:
             row = conn.execute(
-                "SELECT transcript_path FROM media_assets WHERE asset_id = ?",
+                "SELECT transcript_path FROM media_assets WHERE asset_id = ? AND transcript_status = 'completed'",
                 (local_asset_id(video_path),),
             ).fetchone()
     except sqlite3.Error as db_err:
@@ -60,39 +65,11 @@ def _lookup_recorded_transcript_file(video_path: Path, output_dir: Path) -> Path
     return _resolve_transcript_file(transcript_path, output_dir)
 
 
-def _delete_source_after_transcribe(video_path: Path, transcript_path: Any, output_dir: Path) -> bool:
-    if not video_path.exists():
-        return False
-
-    transcript_file = _resolve_transcript_file(transcript_path, output_dir)
-    if not transcript_file or not transcript_file.exists():
-        logger.warning(f"跳过删除源视频：转录文件不存在或已丢失 ({transcript_path})")
-        return False
-
-    return _unlink_source_and_archive(video_path)
-
-
-def _unlink_source_and_archive(video_path: Path) -> bool:
-    try:
-        video_path.unlink()
-    except FileNotFoundError:
-        pass
-    except OSError as e:
-        logger.error(f"删除视频失败: {video_path}, {e}")
-        return False
-
-    from media_tools.assets.service import MediaAssetService
-
-    archived = MediaAssetService.mark_archived(video_path)
-    if archived == 0:
-        logger.warning(f"源视频已删除，但未匹配到可归档素材记录: {video_path}")
-    return True
-
-
 async def run_local_transcribe(
     file_paths: list[str], update_progress_fn=None, delete_after: bool = False, task_id: str | None = None
 ):
     """转写本地视频文件（不经过下载步骤）"""
+    from media_tools.assets.service import MediaAssetService
     from media_tools.core.config import load_pipeline_config
     from media_tools.transcribe.service import create_orchestrator
 
@@ -127,6 +104,7 @@ async def run_local_transcribe(
 
     subtasks: list[dict[str, Any]] = []
     success_paths: list[str] = []
+    transcript_files: dict[str, str] = {}
     failed_paths: list[str] = []
 
     _pb_done = 0
@@ -134,6 +112,8 @@ async def run_local_transcribe(
     # 批量并发时每个文件的实时状态，供任务抽屉「每文件一行」展示
     _file_states: dict[str, dict[str, Any]] = {}
     split_part_paths = {str(part.resolve()) for parts in split_registry.values() for part in parts}
+    deletable = {str(path.resolve()): path for path in valid_paths if str(path.resolve()) not in split_part_paths}
+    deleted: set[str] = set()
     # 抓住主事件循环：上传分片进度回调会在 to_thread 工作线程触发，需投递回此循环（见 _dispatch_progress）
     _main_loop = asyncio.get_running_loop()
 
@@ -145,9 +125,11 @@ async def run_local_transcribe(
             _pb_done += 1
             _terminal_keys.add(key)
             _file_states[key] = {"title": title, "status": "completed", "stage": "完成", "video_path": key}
-            if delete_after and str(video_path.resolve()) not in split_part_paths:
+            resolved = str(video_path.resolve())
+            if delete_after and resolved in deletable and resolved not in deleted:
                 transcript_file = _lookup_recorded_transcript_file(video_path, output_dir)
-                _delete_source_after_transcribe(video_path, transcript_file, output_dir)
+                if transcript_file and not MediaAssetService.archive_and_delete(deletable[resolved], transcript_file):
+                    deleted.add(resolved)
         else:
             is_failed = "已达最大尝试次数" in status
             if is_failed:
@@ -223,11 +205,27 @@ async def run_local_transcribe(
                 except sqlite3.Error as db_err:
                     logger.error(f"DB更新失败 (asset={local_asset_id(video_path)}): {db_err}")
 
+            resolved = str(video_path.resolve())
+            transcript = _resolve_transcript_file(transcript_path, output_dir)
+            if delete_after and resolved not in split_part_paths and resolved not in deleted:
+                failure = (
+                    MediaAssetService.archive_and_delete(deletable[resolved], transcript)
+                    if resolved in deletable else ("archive_error", "转写结果不属于当前任务")
+                )
+                if failure:
+                    report.success -= 1
+                    report.failed += 1
+                    failed_paths.append(str(video_path))
+                    subtasks.append({
+                        "title": video_path.stem, "status": "failed", "video_path": str(video_path),
+                        "error_type": failure[0], "error": failure[1],
+                    })
+                    continue
+                deleted.add(resolved)
+            if transcript:
+                transcript_files[str(video_path)] = str(transcript)
             success_paths.append(str(video_path))
             subtasks.append({"title": video_path.stem, "status": "completed"})
-
-            if delete_after and str(video_path.resolve()) not in split_part_paths:
-                _delete_source_after_transcribe(video_path, transcript_path, output_dir)
 
         else:
             if video_path:
@@ -255,7 +253,12 @@ async def run_local_transcribe(
 
     if delete_after and split_sources_to_delete:
         for source_path in split_sources_to_delete:
-            _unlink_source_and_archive(source_path)
+            if not source_path.is_symlink() and MediaAssetService.mark_archived(source_path) == 1:
+                try:
+                    source_path.unlink(missing_ok=True)
+                except OSError:
+                    MediaAssetService.restore_downloaded(source_path)
+                    logger.warning("删除分段原始文件失败，已撤销归档: %s", source_path)
 
     await call_progress(
         update_progress_fn,
@@ -271,6 +274,7 @@ async def run_local_transcribe(
         "total": total,
         "subtasks": subtasks,
         "success_paths": success_paths,
+        "transcript_files": transcript_files,
         "failed_paths": failed_paths,
     }
 
@@ -399,17 +403,23 @@ def _find_successfully_transcribed_split_sources(
 
     ready: list[Path] = []
     for source, parts in registry.items():
-        all_parts_ready = True
+        all_parts_ready = bool(parts)
+        transcripts: set[Path] = set()
         for part in parts:
             item = result_by_path.get(str(part.resolve()))
             if not item or not item.get("success"):
                 all_parts_ready = False
                 break
             transcript_file = _resolve_transcript_file(item.get("transcript_path"), output_dir)
-            if not transcript_file or not transcript_file.exists():
+            if (
+                not transcript_file or not transcript_file.is_file() or not transcript_file.stat().st_size
+                or not transcript_file.resolve().is_relative_to(output_dir) or transcript_file.samefile(source)
+                or transcript_file.resolve() in transcripts
+            ):
                 all_parts_ready = False
                 logger.warning(f"跳过删除原始大文件：part 转录文件不存在或已丢失 ({part})")
                 break
+            transcripts.add(transcript_file.resolve())
         if all_parts_ready:
             ready.append(source)
     return ready
@@ -466,23 +476,6 @@ def _cleanup_split_parts(registry: dict[Path, list[Path]], report) -> None:
             if str(Path(part).resolve()) in successful:
                 splitter.cleanup_part(part)
         splitter.cleanup_cache_dir_if_empty(source)
-
-
-def _delete_transcribed_videos(video_paths: list[Path], successful_paths: set[str]) -> None:
-    """删除已成功转写的视频文件，并将 media_assets.video_status 标记为 archived。"""
-    from media_tools.assets.service import MediaAssetService
-
-    for path in video_paths:
-        if str(path.resolve()) not in successful_paths:
-            continue
-        MediaAssetService.mark_archived(path)
-        if path.exists():
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as e:
-                logger.error(f"删除视频失败 (DB已更新): {path}, {e}")
 
 
 def _build_subtasks(video_paths: list[Path], report) -> list[dict[str, Any]]:
@@ -775,15 +768,12 @@ async def run_pipeline_for_user(
     # 并发执行批量转写
     report = await orchestrator.transcribe_batch(video_paths, resume=False)
 
+    if delete_after:
+        archive_batch_sources(video_paths, report, config.output_dir)
     success_count = report.success
     failed_count = report.failed
     total_dl_tr_failed = failed_count + (dl_failed_effective if native_douyin else 0)
     export_file = _extract_export_file(report)
-    successful_paths = _extract_successful_paths(report)
-
-    # 删除已转写的视频（如果配置了 delete_after）
-    if delete_after:
-        _delete_transcribed_videos(video_paths, successful_paths)
 
     await call_progress(update_progress_fn, 1.0, f"流水线完成: 成功 {success_count}, 失败 {total_dl_tr_failed}", stage="done")
 
@@ -912,15 +902,12 @@ async def run_batch_pipeline(
     video_paths = [Path(f) for f in new_files]
     report = await orchestrator.transcribe_batch(video_paths, resume=False)
 
+    if delete_after:
+        archive_batch_sources(video_paths, report, config.output_dir)
     success_count = report.success
     failed_count = report.failed
     total_failed = failed_count + dl_failed_count
     export_file = _extract_export_file(report)
-    successful_paths = _extract_successful_paths(report)
-
-    # 删除已转写的视频
-    if delete_after:
-        _delete_transcribed_videos(video_paths, successful_paths)
 
     await call_progress(
         update_progress_fn, 1.0, f"批量流水线完成: 成功 {success_count}, 失败 {total_failed}", stage="done"

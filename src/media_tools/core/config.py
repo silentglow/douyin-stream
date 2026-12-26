@@ -90,8 +90,9 @@ def _get_system_setting(key: str) -> str | None:
     now = time.time()
 
     # 先检查缓存
-    if key in _settings_cache:
-        value, expire_time = _settings_cache[key]
+    cached = _settings_cache.get(key)
+    if cached is not None:
+        value, expire_time = cached
         if now < expire_time:
             return value
 
@@ -115,24 +116,24 @@ def _invalidate_settings_cache(key: str | None = None) -> None:
     """清除设置缓存。"""
     if key is None:
         _settings_cache.clear()
-    elif key in _settings_cache:
-        del _settings_cache[key]
+    else:
+        _settings_cache.pop(key, None)
 
 
 def _set_system_setting(key: str, value: str) -> None:
-    """写入 SystemSettings 表（写入后清除相关缓存）。"""
+    set_runtime_settings({key: value})
+
+
+def set_runtime_settings(updates: dict[str, str | bool | int]) -> None:
+    """原子保存一批设置，提交成功后再失效缓存。"""
+    values = [(key, str(value).lower() if isinstance(value, bool) else str(value)) for key, value in updates.items()]
     try:
         with get_db_connection() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO SystemSettings (key, value) VALUES (?, ?)",
-                (key, value),
-            )
-            conn.commit()
-
-        # 清除相关缓存，确保下次读取时获取最新值
-        _invalidate_settings_cache(key)
+            conn.executemany("INSERT OR REPLACE INTO SystemSettings (key, value) VALUES (?, ?)", values)
     except (sqlite3.Error, OSError) as e:
-        raise ConfigError(f"无法保存配置 {key}: {e}") from e
+        raise ConfigError(f"无法保存配置 {', '.join(updates)}: {e}") from e
+    for key in updates:
+        _invalidate_settings_cache(key)
 
 
 def get_runtime_setting(key: str, default: str | None = None) -> str:
@@ -180,8 +181,7 @@ def normalize_download_proxy(value: str) -> str | None:
 
 def set_runtime_setting(key: str, value: str | bool | int) -> None:
     """设置运行时配置，写入 SystemSettings 表。"""
-    str_value = ("true" if value else "false") if isinstance(value, bool) else str(value)
-    _set_system_setting(key, str_value)
+    set_runtime_settings({key: value})
 
 
 def get_download_engine() -> str:
@@ -380,7 +380,9 @@ class AppConfig:
     @property
     def pipeline_output_dir(self) -> str:
         """Pipeline 输出目录"""
-        return _get_env_str("PIPELINE_OUTPUT_DIR", str(self.project_root / "transcripts"))
+        from media_tools.common.paths import get_transcripts_path
+
+        return _get_env_str("PIPELINE_OUTPUT_DIR") or str(get_transcripts_path())
 
     @property
     def pipeline_delete_after_export(self) -> bool:

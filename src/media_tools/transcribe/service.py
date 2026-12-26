@@ -126,8 +126,18 @@ class OrchestratorV2:
         export_config = get_export_config(self.config.export_format)
 
         try:
-            # 从数据库查询视频标题
-            video_title = _lookup_video_title(video_path)
+            from media_tools.assets.service import MediaAssetService
+            from media_tools.store.db import local_asset_id
+
+            asset_id_for_run = MediaAssetService.find_asset_id_for_video_path(video_path)
+            if asset_id_for_run and asset_id_for_run.isdecimal() and len(asset_id_for_run) <= 20:
+                identifier = asset_id_for_run
+                video_title = _lookup_video_title(video_path) if identifier in video_path.name else None
+            else:
+                identifier = local_asset_id(video_path)[-16:]
+                video_title = None
+            suffix = f" [{identifier}]"
+            video_title = (video_title or video_path.stem)[: 50 - len(suffix)].rstrip() + suffix
 
             # 确定创作者子目录
             creator_folder = self._creator_folder_override or _lookup_creator_folder(video_path) or "未分类"
@@ -154,22 +164,12 @@ class OrchestratorV2:
             preferred_account_id = account_id
             current_account_id: str | None = None
 
-            # 第三阶段：解析 asset_id，三段式 fallback；找不到也允许继续跑（只是没续传能力）
-            from media_tools.assets.service import MediaAssetService
-
-            asset_id_for_run = MediaAssetService.find_asset_id_for_video_path(video_path)
-
-            # 将 asset_id 嵌入输出标题，防止不同视频因标题截断后互相覆盖
-            if asset_id_for_run and video_title:
-                short_id = asset_id_for_run[-8:] if len(asset_id_for_run) >= 8 else asset_id_for_run
-                video_title = f"{video_title} [{short_id}]"
-
             # DB 级断点续传：检查该 asset 是否已有成功的 run（跨账号去重）
             if asset_id_for_run:
                 from media_tools.assets.service import AssetUpdateService
                 from media_tools.transcribe.run_service import TranscribeRunService
 
-                saved = TranscribeRunService.check_saved(asset_id_for_run)
+                saved = TranscribeRunService.check_saved(asset_id_for_run, video_path)
                 if saved:
                     saved_path, saved_account_id = saved
                     logger.info(f"命中缓存转写，跳过: {video_path}")

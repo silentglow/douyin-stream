@@ -398,7 +398,7 @@ async def test_gateway_abnormal_has_more_marks_list_incomplete(monkeypatch, page
     res = await gw.fetch_user_post_pages(SEC_UID)
     assert requested == expected_cursors
     assert res.list_complete is False
-    assert res.fetch_error == ""
+    assert "作品列表" in res.fetch_error
 
 
 @pytest.mark.asyncio
@@ -498,7 +498,9 @@ async def test_creator_sync_native_watermark_only_after_reconcile_and_transcribe
 
 
 @pytest.mark.asyncio
-async def test_creator_sync_native_partial_page_fetch_error_keeps_partial_landing(review_env, monkeypatch):
+@pytest.mark.parametrize("ledger_enabled", [False, True])
+async def test_creator_sync_native_partial_page_fetch_error_keeps_partial_landing(review_env, monkeypatch, ledger_enabled):
+    review_env.set_ledger(ledger_enabled)
     review_env.set_auto_transcribe(True)
     wm_before = "2026-03-01 00:00:00"
     review_env.exec_sql(
@@ -547,6 +549,8 @@ async def test_creator_sync_native_partial_page_fetch_error_keeps_partial_landin
     row = review_env.task_row(tid)
     assert row["status"] == "PARTIAL_FAILED", row
     assert tr_called and len(tr_called[0]) == 1, "部分拉取已落盘的新文件仍应进入自动转写"
+    if ledger_enabled:
+        assert json.loads(row["payload"])["_list_complete"] is False
     assert row["error_msg"]
     wm = review_env.query("SELECT last_fetch_time FROM creators WHERE uid = ?", (UID,))[0]["last_fetch_time"]
     assert wm == wm_before

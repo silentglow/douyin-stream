@@ -26,7 +26,7 @@ import {
   deleteSchedule,
 } from '@/lib/api';
 import type { ScheduleTask } from '@/types';
-import type { CookieCheckResult } from '@/services/settings';
+import type { CookieCheckResult, PipelineConcurrency } from '@/services/settings';
 
 export function useSettings() {
   const settings = useStore((state) => state.settings);
@@ -70,6 +70,8 @@ export function useSettings() {
   const [exportFormat, setExportFormat] = useState('md');
   const [downloadEngine, setDownloadEngine] = useState<'f2' | 'native'>('f2');
   const [autoPipelineEnabled, setAutoPipelineEnabled] = useState(false);
+  const [pipelineConcurrency, setPipelineConcurrency] = useState<PipelineConcurrency | null>(null);
+  const [savingConcurrency, setSavingConcurrency] = useState(false);
   const [taskLedgerEnabled, setTaskLedgerEnabled] = useState(false);
   const [transcriptOutputDir, setTranscriptOutputDir] = useState('');
   const [youtubeProxy, setYoutubeProxy] = useState('');
@@ -115,6 +117,11 @@ export function useSettings() {
     setExportFormat(settings.global_settings.export_format || 'md');
     setDownloadEngine(settings.global_settings.download_engine === 'native' ? 'native' : 'f2');
     setAutoPipelineEnabled(Boolean(settings.global_settings.auto_pipeline_enabled));
+    setPipelineConcurrency({
+      pipeline_max_concurrent_tasks: settings.global_settings.pipeline_max_concurrent_tasks ?? 2,
+      pipeline_download_concurrency: settings.global_settings.pipeline_download_concurrency ?? 3,
+      pipeline_transcribe_concurrency: settings.global_settings.pipeline_transcribe_concurrency ?? 2,
+    });
     setTaskLedgerEnabled(Boolean(settings.global_settings.task_ledger_enabled));
     setTranscriptOutputDir(settings.global_settings.transcript_output_dir || '');
     setYoutubeProxy(settings.global_settings.youtube_proxy || '');
@@ -499,6 +506,20 @@ export function useSettings() {
     }
   }, [autoPipelineEnabled]);
 
+  const handleChangeConcurrency = useCallback(async (key: keyof PipelineConcurrency, value: number) => {
+    if (savingConcurrency || !pipelineConcurrency || pipelineConcurrency[key] === value) return;
+    setSavingConcurrency(true);
+    try {
+      await updateGlobalSettings({ [key]: value });
+      setPipelineConcurrency(current => current && { ...current, [key]: value });
+      toast.success('流水线并发设置已保存');
+    } catch {
+      toast.error('保存并发设置失败，已保留原值');
+    } finally {
+      setSavingConcurrency(false);
+    }
+  }, [pipelineConcurrency, savingConcurrency]);
+
   const handleToggleTaskLedger = useCallback(async (next: boolean) => {
     const prev = taskLedgerEnabled;
     setTaskLedgerEnabled(next);
@@ -631,6 +652,9 @@ export function useSettings() {
     setExportFormat,
     downloadEngine,
     autoPipelineEnabled,
+    pipelineConcurrency,
+    savingConcurrency,
+    handleChangeConcurrency,
     taskLedgerEnabled,
     transcriptOutputDir,
     setTranscriptOutputDir,

@@ -10,12 +10,20 @@ from media_tools.api.app import app
 
 
 @pytest.fixture(autouse=True)
-def _restore_db_path_after_init(monkeypatch):
+def _isolated_assets_db(monkeypatch, tmp_path):
+    from media_tools.core.config import _invalidate_settings_cache
     from media_tools.store import db as store_db
 
-    monkeypatch.setattr(store_db, "_db_path", store_db.get_db_path())
-    yield
-    store_db.close_db_connection()
+    path = str(tmp_path / "assets.db")
+    monkeypatch.setenv("MEDIA_TOOLS_DB_PATH", path)
+    monkeypatch.setattr(store_db, "_db_path", path)
+    store_db.init_db(path)
+    _invalidate_settings_cache()
+    try:
+        yield
+    finally:
+        store_db.close_db_connection()
+        _invalidate_settings_cache()
 
 
 def test_get_assets_by_creator():

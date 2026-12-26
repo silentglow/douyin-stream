@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from media_tools.assets.file_ops import _resolve_asset_video_file, get_source_url_column
+from media_tools.assets.service import MediaAssetService
 from media_tools.common.paths import get_download_path, get_transcripts_path
 from media_tools.core.config import get_runtime_setting_bool
 from media_tools.scheduler.base import BaseWorker, register_worker
@@ -63,41 +64,6 @@ def _build_cleanup_candidates(video_path: Path) -> list[Path]:
         seen.add(rp)
         unique.append(p)
     return unique
-
-
-def _is_marked_archived(video_path: Path, downloads_root: Path) -> bool:
-    """确认 media_assets 中该文件已经是 archived 状态（mark_archived 返回 0 时的兜底核验）。"""
-    try:
-        rel = str(video_path.resolve().relative_to(downloads_root.resolve()))
-    except (OSError, ValueError):
-        rel = video_path.name
-    try:
-        with get_db_connection() as conn:
-            cursor = conn.execute(
-                "SELECT video_status FROM media_assets WHERE video_path = ? OR video_path LIKE ?",
-                (rel, f"%/{video_path.name}"),
-            )
-            for row in cursor.fetchall():
-                status = row["video_status"] if isinstance(row, sqlite3.Row) else row[0]
-                if status == "archived":
-                    return True
-    except sqlite3.Error as exc:
-        logger.warning(f"查询资产归档状态失败 ({video_path}): {exc}")
-    return False
-
-
-def _mark_archived_before_delete(video_path: Path, downloads_root: Path) -> bool:
-    """先落库归档标记再允许删除源文件；无法确认已归档时保留源文件。"""
-    from media_tools.assets.service import MediaAssetService
-
-    archived = False
-    try:
-        archived = MediaAssetService.mark_archived(video_path) > 0
-    except (sqlite3.Error, OSError, RuntimeError) as exc:
-        logger.warning(f"标记资产已归档失败 ({video_path}): {exc}")
-    if archived:
-        return True
-    return _is_marked_archived(video_path, downloads_root)
 
 
 def _discover_creator_files(uid: str) -> tuple[list[str], list[str]]:
@@ -288,9 +254,15 @@ class CreatorTranscribeWorker(BaseWorker):
                 stage="cleanup",
             )
             cleanup_candidates: list[Path] = []
+            inputs = {Path(path) for path in file_paths}
+            transcript_files = result.get("transcript_files") or {}
             for sp in success_paths:
-                if _mark_archived_before_delete(sp, downloads_root):
-                    cleanup_candidates.extend(_build_cleanup_candidates(sp))
+                transcript = transcript_files.get(str(sp))
+                if (
+                    sp in inputs and sp.resolve().is_relative_to(downloads_root) and transcript
+                    and MediaAssetService.archive_completed_transcript(sp, transcript_path=Path(transcript)) == 1
+                ):
+                    cleanup_candidates.extend(path for path in _build_cleanup_candidates(sp) if path == sp or path not in inputs)
                 else:
                     skipped_unarchived.append(str(sp))
                     logger.warning(f"源文件尚未确认归档，跳过删除以保留数据: {sp}")

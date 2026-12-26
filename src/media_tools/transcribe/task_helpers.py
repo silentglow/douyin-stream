@@ -10,10 +10,42 @@ from typing import Any
 
 from media_tools.core import background
 from media_tools.transcribe.media_extensions import MEDIA_EXTENSIONS
+from media_tools.transcribe.models import BatchReport
 
 logger = logging.getLogger(__name__)
 
 MIN_VIDEO_BYTES = 10240  # 10KB
+
+
+def archive_batch_sources(video_paths: list[Path], report: BatchReport, output_dir: Path) -> None:
+    """只清理本批次中有唯一成功结果、真实文稿和归档记录的源文件。"""
+    from media_tools.assets.service import MediaAssetService
+
+    by_path: dict[Path, list[dict]] = {}
+    for item in getattr(report, "results", None) or []:
+        if item.get("video_path"):
+            by_path.setdefault(Path(item["video_path"]).resolve(), []).append(item)
+    results = []
+    for video in video_paths:
+        matches = by_path.pop(video.resolve(), [])
+        if len(matches) != 1:
+            results.append({
+                "video_path": str(video), "success": False, "error_type": "archive_error",
+                "error": "未返回唯一转写结果，已保留源视频",
+            })
+            continue
+        item = matches[0]
+        if item.get("success"):
+            raw = item.get("transcript_path")
+            transcript = Path(output_dir) / raw if raw else None
+            failure = MediaAssetService.archive_and_delete(video, transcript)
+            if failure:
+                item.update(success=False, error_type=failure[0], error=failure[1])
+                logger.warning("%s: %s", video, failure[1])
+        results.append(item)
+    report.results = results
+    report.success = sum(1 for item in results if item.get("success"))
+    report.failed = len(results) - report.success
 
 
 async def call_progress(

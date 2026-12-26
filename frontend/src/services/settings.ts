@@ -165,6 +165,10 @@ export type GlobalSettingsPatch = {
   pipeline_transcribe_concurrency?: number;
 };
 
+export type PipelineConcurrency = Required<Pick<GlobalSettingsPatch,
+  'pipeline_max_concurrent_tasks' | 'pipeline_download_concurrency' | 'pipeline_transcribe_concurrency'
+>>;
+
 export const updateGlobalSettings = async (
   payload: GlobalSettingsPatch,
   signal?: AbortSignal
